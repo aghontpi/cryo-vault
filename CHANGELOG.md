@@ -5,6 +5,8 @@ cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
 ## [0.4.0] - Unreleased
 
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
+
 ### Added
 
 - **Local conversation viewer:** Browse and search archived conversations, filter by source and date, inspect session details, and find text within an open conversation.
@@ -20,7 +22,7 @@ cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
 ### Download
 
-Use the [installation instructions](https://github.com/aghontpi/cryo-vault/tree/v0.4.0#install) to install or upgrade the CLI and MCP server. Download the viewer separately, run it, and open the complete local URL printed in the terminal.
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.4.0/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately, run it, and open the complete local URL printed in the terminal.
 
 | Platform | x64 viewer | ARM64 viewer |
 | --- | --- | --- |
@@ -31,6 +33,10 @@ Use the [installation instructions](https://github.com/aghontpi/cryo-vault/tree/
 ### Verification
 
 The viewer is smoke-tested on macOS ARM64 and on Linux and Windows x64. Runtime verification for macOS x64, Linux ARM64, and Windows ARM64 is pending.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
 
 #### SHA-256
 
