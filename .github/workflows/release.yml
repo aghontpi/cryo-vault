@@ -91,14 +91,14 @@ jobs:
       matrix:
         include:
           - label: macOS arm64
-            runner: macos-15
+            runner: macos-15-intel
             target: aarch64-apple-darwin
             platform: macos
             arch: arm64
             extension: ''
             builder: cargo
           - label: macOS x64
-            runner: macos-15
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             platform: macos
             arch: x64

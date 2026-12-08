@@ -22,7 +22,7 @@ cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
 ### Download
 
-Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.4.0/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately, run it, and open the complete local URL printed in the terminal.
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.4.0/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
 
 | Platform | x64 viewer | ARM64 viewer |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/
 
 ### Verification
 
-The viewer is smoke-tested on macOS ARM64 and on Linux and Windows x64. Runtime verification for macOS x64, Linux ARM64, and Windows ARM64 is pending.
+Local macOS ARM64 and x64 builds passed viewer startup and search smoke tests, with the x64 test running under Rosetta. The packaged Linux and Windows x64 viewers are smoke-tested in the release workflow. Runtime verification on native Intel Macs, Linux ARM64, and Windows ARM64 is pending.
 
 ### Signing Notice
 
