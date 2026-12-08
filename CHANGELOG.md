@@ -14,6 +14,10 @@ cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 - **Builds:** Use supported macOS runners and pin the cross-compilation tools for Linux and Windows.
 - **Release bundles:** Include standalone viewer binaries for macOS, Linux, and Windows on x64 and ARM64.
 
+### Fixes
+
+- **Cursor capture:** Import transcripts whose message roles are stored outside the nested message content.
+
 ### Download
 
 Use the [installation instructions](https://github.com/aghontpi/cryo-vault/tree/v0.4.0#install) to install or upgrade the CLI and MCP server. Download the viewer separately, run it, and open the complete local URL printed in the terminal.
