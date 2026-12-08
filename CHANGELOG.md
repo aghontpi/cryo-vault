@@ -14,13 +14,23 @@ cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 - **Builds:** Use supported macOS runners and pin the cross-compilation tools for Linux and Windows.
 - **Release bundles:** Include standalone viewer binaries for macOS, Linux, and Windows on x64 and ARM64.
 
-## Download
+### Download
 
-Choose the `cryo-vault-ui-v0.4.0-<platform>-<arch>` asset for your system (with `.exe` on Windows). Run it and open the complete local URL printed in the terminal. The existing installer does not install the viewer.
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/tree/v0.4.0#install) to install or upgrade the CLI and MCP server. Download the viewer separately, run it, and open the complete local URL printed in the terminal.
+
+| Platform | x64 viewer | ARM64 viewer |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.4.0-macos-x64` | `cryo-vault-ui-v0.4.0-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.4.0-linux-x64` | `cryo-vault-ui-v0.4.0-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.4.0-windows-x64.exe` | `cryo-vault-ui-v0.4.0-windows-arm64.exe` |
 
 ### Verification
 
-Verify the downloaded binary with its entry in `SHA256SUMS-v0.4.0.txt`. The viewer was smoke-tested on macOS. Cross-platform builds passed, but viewer execution on Linux and Windows remains unverified.
+The viewer is smoke-tested on macOS ARM64 and on Linux and Windows x64. Runtime verification for macOS x64, Linux ARM64, and Windows ARM64 is pending.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.4.0.txt`.
 
 **Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.3.0...v0.4.0
 

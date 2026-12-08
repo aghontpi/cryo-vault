@@ -17,6 +17,9 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.tag }}
+
 jobs:
   validate:
     name: Validate release request
@@ -47,9 +50,15 @@ jobs:
             echo "Tag must be a stable SemVer value in vX.Y.Z form." >&2
             exit 1
           fi
+          sha="$(git rev-parse HEAD)"
+          if git show-ref --verify --quiet "refs/tags/$tag" &&
+             [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$sha" ]]; then
+            echo "Existing tag $tag does not point to the validated main commit." >&2
+            exit 1
+          fi
           bash scripts/extract-release-notes.sh "$tag" > release-notes.md
           test -s release-notes.md
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Upload curated release notes
         uses: actions/upload-artifact@v4
@@ -59,6 +68,7 @@ jobs:
           if-no-files-found: error
 
   validate-source:
+    if: inputs.stage == 'draft'
     name: Test the release commit
     needs: validate
     runs-on: ubuntu-latest
@@ -73,6 +83,7 @@ jobs:
       - run: ./scripts/capture-smoke-test.sh
 
   build:
+    if: inputs.stage == 'draft'
     name: Build ${{ matrix.label }}
     needs: validate
     strategy:
@@ -156,7 +167,7 @@ jobs:
         uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: release-${{ matrix.platform }}-${{ matrix.arch }}
+          name: release-bin-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
       - name: Retry artifact upload
@@ -164,7 +175,7 @@ jobs:
         if: steps.upload_artifacts.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.platform }}-${{ matrix.arch }}-retry
+          name: release-bin-${{ matrix.platform }}-${{ matrix.arch }}-retry
           path: dist/
           if-no-files-found: error
       - name: Fail if artifact upload did not recover
@@ -176,18 +187,23 @@ jobs:
     needs: [validate, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: release-*
+          pattern: release-bin-*
           path: dist
           merge-multiple: true
       - name: Generate checksum manifest
         shell: bash
         run: |
           set -euo pipefail
-          cd dist
-          shasum -a 256 cryo-vault-* | sort > "SHA256SUMS-${{ inputs.tag }}.txt"
-          shasum -a 256 -c "SHA256SUMS-${{ inputs.tag }}.txt"
+          (
+            cd dist
+            shasum -a 256 cryo-vault-* | LC_ALL=C sort > "SHA256SUMS-${{ inputs.tag }}.txt"
+          )
+          bash scripts/validate-release-bundle.sh dist "${{ inputs.tag }}"
       - name: Upload assembled release bundle
         uses: actions/upload-artifact@v4
         with:
@@ -195,10 +211,43 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  smoke-viewer:
+    name: Smoke-test viewer on ${{ matrix.platform }} x64
+    needs: [validate, assemble]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+            extension: ''
+          - platform: windows
+            runner: windows-latest
+            extension: '.exe'
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
+      - name: Verify the packaged viewer can search a captured session
+        shell: bash
+        env:
+          SUFFIX: ${{ inputs.tag }}-${{ matrix.platform }}-x64${{ matrix.extension }}
+        run: |
+          chmod +x "dist/cryo-vault-$SUFFIX" "dist/cryo-vault-ui-$SUFFIX"
+          node scripts/viewer-smoke-test.mjs "dist/cryo-vault-$SUFFIX" "dist/cryo-vault-ui-$SUFFIX"
+
   draft:
     name: Create or refresh draft release
     if: inputs.stage == 'draft'
-    needs: [validate, validate-source, assemble]
+    needs: [validate, validate-source, assemble, smoke-viewer]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -221,21 +270,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --json isDraft --jq .isDraft > draft-state.txt 2>/dev/null; then
-            if [[ "$(cat draft-state.txt)" != true ]]; then
-              echo "Refusing to replace an already published release: $TAG" >&2
+          title="$TAG - ($(LC_ALL=C TZ=Asia/Kolkata date '+%b %-d, %Y'))"
+          awk -v manifest="dist/SHA256SUMS-$TAG.txt" '
+            { print }
+            /^#### SHA-256$/ {
+              print ""
+              print "```text"
+              while ((getline checksum < manifest) > 0) print checksum
+              close(manifest)
+              print "```"
+            }
+          ' release-notes/release-notes.md > draft-notes.md
+          if gh release view "$TAG" --json isDraft,targetCommitish > draft-state.json 2>/dev/null; then
+            if ! jq -e --arg sha "$SHA" '.isDraft and .targetCommitish == $sha' draft-state.json >/dev/null; then
+              echo "Release $TAG must be a draft targeting the validated main commit $SHA." >&2
               exit 1
             fi
-            gh release edit "$TAG" --title "$TAG — Automatic agent conversation capture" --notes-file release-notes/release-notes.md --draft
+            gh release edit "$TAG" --title "$title" --notes-file draft-notes.md --draft
           else
-            gh release create "$TAG" --target "$SHA" --title "$TAG — Automatic agent conversation capture" --notes-file release-notes/release-notes.md --draft
+            gh release create "$TAG" --target "$SHA" --title "$title" --notes-file draft-notes.md --draft
           fi
           gh release upload "$TAG" dist/* --clobber
 
   publish:
     name: Publish reviewed draft release
     if: inputs.stage == 'publish'
-    needs: [validate, validate-source, assemble]
+    needs: validate
     runs-on: ubuntu-latest
     environment: release
     steps:
@@ -243,38 +303,6 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.sha }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-bundle
-          path: dist
-          merge-multiple: true
-      - name: Normalize and validate release bundle
-        shell: bash
-        run: |
-          set -euo pipefail
-          while IFS= read -r -d '' asset; do
-            name="$(basename "$asset")"
-            [[ "$asset" == "dist/$name" ]] || cp "$asset" "dist/$name"
-          done < <(find dist -type f -name 'cryo-vault-*' -print0)
-          binary_count="$(find dist -maxdepth 1 -type f -name 'cryo-vault-*' -print | wc -l | tr -d '[:space:]')"
-          if [[ "$binary_count" -ne 18 ]]; then
-            echo "Expected 18 release binaries in dist; found $binary_count." >&2
-            find dist -maxdepth 3 -type f -print >&2
-            exit 1
-          fi
-          for platform in macos linux windows; do
-            extension=''
-            [[ "$platform" == windows ]] && extension='.exe'
-            for arch in x64 arm64; do
-              for binary in cryo-vault cryo-vault-mcp cryo-vault-ui; do
-                expected="dist/$binary-${{ inputs.tag }}-$platform-$arch$extension"
-                if [[ ! -f "$expected" ]]; then
-                  echo "Missing release asset: $expected" >&2
-                  exit 1
-                fi
-              done
-            done
-          done
       - name: Verify and publish the draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -292,9 +320,12 @@ jobs:
             echo "Draft release $TAG does not target the validated main commit." >&2
             exit 1
           fi
-          (
-            cd dist
-            shasum -a 256 -c "SHA256SUMS-$TAG.txt"
-          )
-          gh release upload "$TAG" dist/* --clobber
-          gh release edit "$TAG" --draft=false --latest
+          gh release download "$TAG" --pattern '*' --dir dist
+          asset_count="$(find dist -maxdepth 1 -type f | wc -l)"
+          if [[ "$asset_count" -ne 19 ]]; then
+            echo "Expected 18 release binaries and one checksum manifest; found $asset_count assets." >&2
+            exit 1
+          fi
+          bash scripts/validate-release-bundle.sh dist "$TAG"
+          title="$TAG - ($(LC_ALL=C TZ=Asia/Kolkata date '+%b %-d, %Y'))"
+          gh release edit "$TAG" --title "$title" --draft=false --latest
