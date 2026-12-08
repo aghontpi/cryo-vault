@@ -3,6 +3,47 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
+## [0.4.0] - Unreleased
+
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
+
+### Added
+
+- **Local conversation viewer:** Browse and search archived conversations, filter by source and date, inspect session details, and find text within an open conversation.
+
+### Updates
+
+- **Builds:** Use supported macOS runners and pin the cross-compilation tools for Linux and Windows.
+- **Release bundles:** Include standalone viewer binaries for macOS, Linux, and Windows on x64 and ARM64.
+
+### Fixes
+
+- **Cursor capture:** Import transcripts whose message roles are stored outside the nested message content.
+
+### Download
+
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.4.0/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
+
+| Platform | x64 viewer | ARM64 viewer |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.4.0-macos-x64` | `cryo-vault-ui-v0.4.0-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.4.0-linux-x64` | `cryo-vault-ui-v0.4.0-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.4.0-windows-x64.exe` | `cryo-vault-ui-v0.4.0-windows-arm64.exe` |
+
+### Verification
+
+Local macOS ARM64 and x64 builds passed viewer startup and search smoke tests, with the x64 test running under Rosetta. The packaged Linux and Windows x64 viewers are smoke-tested in the release workflow. Runtime verification on native Intel Macs, Linux ARM64, and Windows ARM64 is pending.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.4.0.txt`.
+
+**Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.3.0...v0.4.0
+
 ## [0.3.0] - 2026-09-04
 
 ### Added
