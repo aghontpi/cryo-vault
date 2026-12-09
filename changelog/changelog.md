@@ -3,7 +3,39 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
-## [0.4.0] - Unreleased
+## [0.4.1] - Unreleased
+
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
+
+### Fixes
+
+- **Capture dry runs:** Preview which sessions would be written and which files still need an unchanged observation. Repeated previews leave the archive and capture state untouched.
+
+### Download
+
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.4.1/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
+
+| Platform | x64 viewer | ARM64 viewer |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.4.1-macos-x64` | `cryo-vault-ui-v0.4.1-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.4.1-linux-x64` | `cryo-vault-ui-v0.4.1-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.4.1-windows-x64.exe` | `cryo-vault-ui-v0.4.1-windows-arm64.exe` |
+
+### Verification
+
+The packaged Linux and Windows x64 viewers are smoke-tested in the release workflow. Runtime verification on native Intel Macs, Linux ARM64, and Windows ARM64 is pending.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.4.1.txt`.
+
+**Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.4.0...v0.4.1
+
+## [0.4.0] - 2026-12-09
 
 ***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
 
