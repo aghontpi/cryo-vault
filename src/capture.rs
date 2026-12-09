@@ -893,6 +893,12 @@ fn parse_transcript_detailed(
         } else {
             copilot
         }
+    } else if platform == Platform::Cursor
+        && value
+            .as_ref()
+            .is_some_and(|value| value.get("role").is_some())
+    {
+        parse_jsonl(platform, path, bytes, &file_fingerprint)?
     } else if let Some(value) = value {
         parse_document(platform, path, &value, &file_fingerprint)?
     } else {
@@ -2128,20 +2134,35 @@ fn with_capture_metadata(
 }
 
 fn collect_message_records(value: &Value, out: &mut Vec<MessageV1>) {
+    collect_message_records_with_role(value, None, out);
+}
+
+fn collect_message_records_with_role(
+    value: &Value,
+    inherited_role: Option<MessageRole>,
+    out: &mut Vec<MessageV1>,
+) {
     let Some(object) = value.as_object() else {
         return;
     };
     if let Some(nested) = object.get("message")
         && nested.is_object()
     {
-        collect_message_records(nested, out);
+        if !is_hidden_record(object) {
+            let wrapper_role = object
+                .get("role")
+                .and_then(Value::as_str)
+                .and_then(normalize_role)
+                .or(inherited_role);
+            collect_message_records_with_role(nested, wrapper_role, out);
+        }
         return;
     }
     let role = object
         .get("role")
         .and_then(Value::as_str)
         .or_else(|| object.get("type").and_then(Value::as_str));
-    let role = role.and_then(normalize_role);
+    let role = role.and_then(normalize_role).or(inherited_role);
     if let Some(role) = role {
         if role == MessageRole::Thought {
             return;
@@ -3493,6 +3514,27 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].messages.len(), 3);
         assert!(!sessions[0].extract_full_text().contains("secret"));
+    }
+
+    #[test]
+    fn parses_cursor_wrapped_messages_and_omits_hidden_content() {
+        let first =
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"Cursor prompt"}]}}"#;
+        let rest = r#"{"role":"assistant","message":{"content":[{"type":"thinking","text":"hidden thought"},{"type":"text","text":"Cursor answer"}]}}
+{"role":"assistant","hidden":true,"message":{"content":[{"type":"text","text":"hidden wrapper"}]}}"#;
+        let transcript = format!("{first}\n{rest}");
+        let path = Path::new("cursor.jsonl");
+
+        let single = parse_transcript(Platform::Cursor, path, first.as_bytes()).unwrap();
+        assert_eq!(single[0].messages.len(), 1);
+        assert_eq!(single[0].messages[0].content, "Cursor prompt");
+
+        let sessions = parse_transcript(Platform::Cursor, path, transcript.as_bytes()).unwrap();
+        let messages = &sessions[0].messages;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, MessageRole::User);
+        assert_eq!(messages[1].role, MessageRole::Model);
+        assert_eq!(messages[1].content, "Cursor answer");
     }
 
     #[test]

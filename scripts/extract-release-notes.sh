@@ -18,6 +18,7 @@ fi
 awk -v heading="## [$version]" '
     index($0, heading) == 1 { found = 1; next }
     found && /^## \[/ { exit }
+    found && /^### (Added|Updates|Fixes|Download)$/ { sub(/^#/, "") }
     found { print }
     END {
         if (!found) {
