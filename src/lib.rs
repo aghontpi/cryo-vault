@@ -1,5 +1,7 @@
 /// Nightly local transcript discovery, parsing, and scheduling.
 pub mod capture;
+/// Conservative, read-only extraction for DeepSeek Harness session logs.
+mod deepseek_harness;
 /// Indexing and search logic (Bloom filters, BlockIndex).
 pub mod index;
 /// File locking mechanism for concurrency safety.

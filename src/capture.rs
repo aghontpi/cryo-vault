@@ -40,6 +40,7 @@ pub enum Platform {
     Cursor,
     GeminiCli,
     Antigravity,
+    DeepSeekHarness,
     Generic,
 }
 
@@ -53,6 +54,7 @@ impl Platform {
             Self::Cursor => "cursor",
             Self::GeminiCli => "gemini-cli",
             Self::Antigravity => "antigravity",
+            Self::DeepSeekHarness => "deepseek-harness",
             Self::Generic => "generic",
         }
     }
@@ -66,6 +68,7 @@ impl Platform {
                 Self::Cursor,
                 Self::GeminiCli,
                 Self::Antigravity,
+                Self::DeepSeekHarness,
                 Self::Generic,
             ]
         } else {
@@ -92,6 +95,7 @@ impl FromStr for Platform {
             "cursor" => Ok(Self::Cursor),
             "gemini" | "gemini-cli" => Ok(Self::GeminiCli),
             "antigravity" => Ok(Self::Antigravity),
+            "deepseek-harness" | "dsh" | "deepseek" => Ok(Self::DeepSeekHarness),
             "generic" | "json" => Ok(Self::Generic),
             other => Err(anyhow!("unsupported capture platform: {other}")),
         }
@@ -346,6 +350,9 @@ fn run_once(
     let storage = Storage::new(db_path.to_path_buf());
     let mut duplicate_owners = load_duplicate_owners(db_path)?;
     let mut imports = Vec::new();
+    let mut pending_imports = HashMap::<String, (String, String, Option<String>)>::new();
+    let mut pending_duplicate_files = HashMap::<String, Vec<(String, Option<String>)>>::new();
+    let mut conflicted_ids = HashSet::<String>::new();
     let mut duplicate_state_changed = false;
     let mut resolved_hint_paths = HashSet::new();
     let mut resolved_session_ids = HashSet::new();
@@ -367,6 +374,21 @@ fn run_once(
             }
         };
         let size = metadata.len();
+        if candidate.platform == Platform::DeepSeekHarness
+            && size > crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64
+        {
+            report.skipped_empty += 1;
+            report.skipped_unsupported += 1;
+            add_candidate_report(
+                &mut report,
+                &candidate,
+                "empty",
+                Some("DeepSeek Harness transcript exceeds encoded byte limit".to_string()),
+                pass,
+                observer,
+            );
+            continue;
+        }
         let modified_at = metadata
             .modified()
             .ok()
@@ -389,12 +411,23 @@ fn run_once(
                 continue;
             }
         };
+        let changed_while_reading = fs::metadata(&candidate.path).is_ok_and(|after| {
+            after.len() != size
+                || after
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(modified_at)
+                    != modified_at
+        });
         let fingerprint = fingerprint_bytes(&bytes);
         let key = candidate.path.to_string_lossy().to_string();
         let previous = state.files.get(&key);
-        let unchanged_observation = previous.is_some_and(|old| {
-            old.size == size && old.modified_at == modified_at && old.fingerprint == fingerprint
-        });
+        let unchanged_observation = !changed_while_reading
+            && previous.is_some_and(|old| {
+                old.size == size && old.modified_at == modified_at && old.fingerprint == fingerprint
+            });
         let previously_captured = previous.and_then(|old| old.captured_fingerprint.clone());
         let already_captured = previously_captured.as_deref() == Some(&fingerprint);
         let stable_observations = if unchanged_observation {
@@ -405,7 +438,7 @@ fn run_once(
             1
         };
         let hinted_path = hinted_paths.contains(&candidate.path);
-        let stable = hinted_path || stable_observations >= 2;
+        let stable = !changed_while_reading && (hinted_path || stable_observations >= 2);
 
         state.files.insert(
             key.clone(),
@@ -413,7 +446,7 @@ fn run_once(
                 size,
                 modified_at,
                 fingerprint: fingerprint.clone(),
-                captured_fingerprint: previously_captured,
+                captured_fingerprint: previously_captured.clone(),
                 last_seen_at: now,
                 stable_observations,
             },
@@ -425,11 +458,15 @@ fn run_once(
                 &mut report,
                 &candidate,
                 "awaiting second observation",
-                Some(if options.dry_run {
+                Some(if changed_while_reading {
+                    "transcript changed while being read; retry after it settles".to_string()
+                } else if options.dry_run {
                     "first observation would be recorded by a real run; dry run does not save it"
+                        .to_string()
                 } else {
                     "first observation recorded; waiting for an unchanged second observation"
-                }.to_string()),
+                        .to_string()
+                }),
                 pass,
                 observer,
             );
@@ -484,7 +521,11 @@ fn run_once(
                 &mut report,
                 &candidate,
                 "empty",
-                Some(reason.as_str().to_string()),
+                Some(
+                    parsed
+                        .empty_detail
+                        .unwrap_or_else(|| reason.as_str().to_string()),
+                ),
                 pass,
                 observer,
             );
@@ -508,7 +549,13 @@ fn run_once(
         }
 
         let mut imported_from_candidate = false;
+        let mut duplicate_of_pending = false;
+        let mut failed_reason = None;
         for (session_index, mut session) in sessions.into_iter().enumerate() {
+            if conflicted_ids.contains(&session.id) {
+                failed_reason = Some("conflicting sessions share the same capture ID".to_string());
+                continue;
+            }
             if let Some(source_id) = metadata_value(&session, "platform_session_id") {
                 resolved_session_ids.insert(source_id);
             }
@@ -516,6 +563,41 @@ fn run_once(
                 .filter(|id| !id.is_empty() && id != "unknown");
             let existing = storage.get_session_by_id(&session.id)?;
             let session_fingerprint = fingerprint_for_session(&session);
+            if let Some((pending_fingerprint, _, _)) = pending_imports.get(&session.id) {
+                if *pending_fingerprint == session_fingerprint {
+                    report.skipped_unchanged += 1;
+                    duplicate_of_pending = true;
+                    let duplicates = pending_duplicate_files
+                        .entry(session.id.clone())
+                        .or_default();
+                    if !duplicates.iter().any(|(path, _)| path == &key) {
+                        duplicates.push((key.clone(), previously_captured.clone()));
+                    }
+                    continue;
+                }
+                if let Some((_, first_key, previous_captured)) = pending_imports.remove(&session.id)
+                {
+                    rollback_captured_candidate(
+                        &mut state,
+                        &mut report,
+                        &first_key,
+                        previous_captured,
+                    );
+                }
+                if let Some(duplicates) = pending_duplicate_files.remove(&session.id) {
+                    for (duplicate_key, previous_captured) in duplicates {
+                        rollback_captured_candidate(
+                            &mut state,
+                            &mut report,
+                            &duplicate_key,
+                            previous_captured,
+                        );
+                    }
+                }
+                conflicted_ids.insert(session.id.clone());
+                failed_reason = Some("conflicting sessions share the same capture ID".to_string());
+                continue;
+            }
             let is_unchanged = existing
                 .as_ref()
                 .and_then(|existing| metadata_value(existing, "content_fingerprint"))
@@ -532,6 +614,15 @@ fn run_once(
             if is_unchanged || duplicate_archived {
                 report.skipped_unchanged += 1;
             } else {
+                if existing.as_ref().is_some_and(|existing| {
+                    metadata_value(existing, "source_path")
+                        .is_some_and(|path| path != key && Path::new(&path).is_file())
+                }) {
+                    conflicted_ids.insert(session.id.clone());
+                    failed_reason =
+                        Some("conflicting sessions share the same capture ID".to_string());
+                    continue;
+                }
                 if let Some(existing) = existing.as_ref() {
                     if source_id.is_none() {
                         session.id = existing.id.clone();
@@ -541,7 +632,16 @@ fn run_once(
                         metadata_u64(existing, "capture_revision").unwrap_or(1) + 1,
                     );
                 }
+                let session_id = session.id.clone();
                 imports.push(session);
+                pending_imports.insert(
+                    session_id,
+                    (
+                        session_fingerprint,
+                        key.clone(),
+                        previously_captured.clone(),
+                    ),
+                );
                 if let Some(duplicate_key) = duplicate_key {
                     duplicate_owners.insert(
                         duplicate_owner_key(&candidate, session_index),
@@ -552,27 +652,46 @@ fn run_once(
                 imported_from_candidate = true;
             }
         }
-        add_candidate_report(
-            &mut report,
-            &candidate,
-            if imported_from_candidate {
-                "imported"
-            } else {
-                "unchanged"
-            },
-            if imported_from_candidate {
-                None
-            } else {
-                Some("duplicate already archived".to_string())
-            },
-            pass,
-            observer,
-        );
-        if imported_from_candidate && let Some(file_state) = state.files.get_mut(&key) {
+        let failed = failed_reason.is_some();
+        if let Some(reason) = failed_reason {
+            report.failed_files += 1;
+            add_candidate_report(
+                &mut report,
+                &candidate,
+                "failed",
+                Some(reason),
+                pass,
+                observer,
+            );
+        } else {
+            add_candidate_report(
+                &mut report,
+                &candidate,
+                if imported_from_candidate {
+                    "imported"
+                } else {
+                    "unchanged"
+                },
+                if imported_from_candidate {
+                    None
+                } else {
+                    Some("duplicate already archived".to_string())
+                },
+                pass,
+                observer,
+            );
+        }
+        if !failed
+            && (imported_from_candidate || duplicate_of_pending)
+            && let Some(file_state) = state.files.get_mut(&key)
+        {
             file_state.captured_fingerprint = Some(fingerprint);
         }
     }
 
+    if !conflicted_ids.is_empty() {
+        imports.retain(|session| !conflicted_ids.contains(&session.id));
+    }
     let import_count = imports.len();
     if !options.dry_run && !imports.is_empty() {
         report.imported_sessions = storage.append_bulk(imports)?;
@@ -601,6 +720,32 @@ fn run_once(
     }
     observer(CaptureEvent::PassCompleted { pass });
     Ok(report)
+}
+
+fn rollback_captured_candidate(
+    state: &mut CaptureState,
+    report: &mut CaptureReport,
+    key: &str,
+    previous_captured: Option<String>,
+) {
+    if let Some(file_state) = state.files.get_mut(key) {
+        file_state.captured_fingerprint = previous_captured;
+    }
+    let newly_failed = report
+        .candidates
+        .iter_mut()
+        .find(|candidate| candidate.path == key)
+        .is_some_and(|candidate| {
+            if candidate.outcome == "failed" {
+                return false;
+            }
+            candidate.outcome = "failed".to_string();
+            candidate.reason = Some("conflicting sessions share the same capture ID".to_string());
+            true
+        });
+    if newly_failed {
+        report.failed_files += 1;
+    }
 }
 
 fn add_candidate_report(
@@ -864,6 +1009,7 @@ impl EmptyTranscriptReason {
 struct ParsedTranscript {
     sessions: Vec<ChatSessionV1>,
     empty_reason: Option<EmptyTranscriptReason>,
+    empty_detail: Option<String>,
 }
 
 fn parse_transcript_detailed(
@@ -872,6 +1018,9 @@ fn parse_transcript_detailed(
     bytes: &[u8],
 ) -> Result<ParsedTranscript> {
     let file_fingerprint = fingerprint_bytes(bytes);
+    if platform == Platform::DeepSeekHarness {
+        return parse_deepseek_harness_transcript(path, bytes, &file_fingerprint);
+    }
     let value = serde_json::from_slice::<Value>(bytes).ok();
     let mut empty_reason = None;
     let mut sessions = if platform == Platform::Antigravity {
@@ -941,7 +1090,106 @@ fn parse_transcript_detailed(
     Ok(ParsedTranscript {
         sessions,
         empty_reason,
+        empty_detail: None,
     })
+}
+
+fn parse_deepseek_harness_transcript(
+    path: &Path,
+    bytes: &[u8],
+    file_fingerprint: &str,
+) -> Result<ParsedTranscript> {
+    use crate::deepseek_harness::{DeepSeekEmpty, DeepSeekOutcome};
+
+    let outcome = crate::deepseek_harness::parse(path, bytes)
+        .map_err(|error| anyhow!("malformed DeepSeek Harness transcript: {error}"))?;
+    match outcome {
+        DeepSeekOutcome::Session(parsed) => {
+            let parsed = *parsed;
+            let mut session = make_session(
+                Platform::DeepSeekHarness,
+                path,
+                &parsed.source_id,
+                parsed.model.clone(),
+                parsed.created_at,
+                parsed.messages,
+            );
+            if parsed.title.is_some() {
+                session.title = parsed.title;
+            }
+            let mut session = with_capture_metadata(
+                session,
+                Platform::DeepSeekHarness,
+                path,
+                Some(&parsed.source_id),
+                file_fingerprint,
+            );
+            let mut metadata = serde_json::from_str::<Value>(&session.metadata_json)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            metadata.insert(
+                "parser_version".into(),
+                Value::String(crate::deepseek_harness::PARSER_VERSION.into()),
+            );
+            metadata.insert(
+                "records_read".into(),
+                Value::Number((parsed.records_read as u64).into()),
+            );
+            metadata.insert(
+                "visible_messages_extracted".into(),
+                Value::Number((session.messages.len() as u64).into()),
+            );
+            metadata.insert(
+                "malformed_records".into(),
+                Value::Number((parsed.malformed_records as u64).into()),
+            );
+            metadata.insert(
+                "records_skipped_by_reason".into(),
+                serde_json::to_value(&parsed.skipped_by_reason)?,
+            );
+            metadata.insert(
+                "delegation_depth".into(),
+                Value::Number(parsed.delegation_depth.into()),
+            );
+            metadata.insert("is_seeded".into(), Value::Bool(parsed.is_seeded));
+            if let Some(provider) = parsed.provider {
+                metadata.insert("source_provider".into(), Value::String(provider));
+            }
+            if let Some(cwd) = parsed.cwd {
+                metadata.insert("source_cwd".into(), Value::String(cwd));
+            }
+            if let Some(preset) = parsed.agent_preset {
+                metadata.insert("agent_preset".into(), Value::String(preset));
+            }
+            if let Some(parent) = parsed.parent_session_id {
+                metadata.insert("parent_session_id".into(), Value::String(parent));
+            }
+            session.metadata_json = Value::Object(metadata).to_string();
+            Ok(ParsedTranscript {
+                sessions: vec![session],
+                empty_reason: None,
+                empty_detail: None,
+            })
+        }
+        DeepSeekOutcome::Empty(DeepSeekEmpty::Empty) => Ok(ParsedTranscript {
+            sessions: Vec::new(),
+            empty_reason: Some(EmptyTranscriptReason::Empty),
+            empty_detail: None,
+        }),
+        DeepSeekOutcome::Empty(DeepSeekEmpty::NoVisibleConversationRecords) => {
+            Ok(ParsedTranscript {
+                sessions: Vec::new(),
+                empty_reason: Some(EmptyTranscriptReason::NoVisibleConversationRecords),
+                empty_detail: None,
+            })
+        }
+        DeepSeekOutcome::Unsupported(detail) => Ok(ParsedTranscript {
+            sessions: Vec::new(),
+            empty_reason: Some(EmptyTranscriptReason::UnsupportedSourceRecord),
+            empty_detail: Some(detail),
+        }),
+    }
 }
 
 fn classify_empty_transcript(bytes: &[u8]) -> EmptyTranscriptReason {
@@ -2391,6 +2639,12 @@ pub fn fingerprint_for_session(session: &ChatSessionV1) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(&semantic_message).unwrap_or_default());
         bytes.push(b'\n');
     }
+    // DeepSeek Harness can emit a generated title after the visible messages
+    // have stabilized. Treat a settled title change as a new logical revision
+    // without altering the historical fingerprint of other platforms.
+    if session.source.as_deref() == Some(Platform::DeepSeekHarness.slug()) {
+        bytes.extend_from_slice(&serde_json::to_vec(&session.title).unwrap_or_default());
+    }
     format!("{:016x}", fnv1a(&bytes))
 }
 
@@ -2451,6 +2705,7 @@ fn default_roots(platform: Platform) -> Vec<(Platform, PathBuf)> {
             Platform::Cursor => home.join(".cursor/projects"),
             Platform::GeminiCli => home.join(".gemini/tmp"),
             Platform::Antigravity => home.join(".gemini/antigravity-cli"),
+            Platform::DeepSeekHarness => deepseek_harness_sessions_root(&home),
             Platform::Generic => continue,
             Platform::All => unreachable!(),
         };
@@ -2468,13 +2723,59 @@ fn default_roots(platform: Platform) -> Vec<(Platform, PathBuf)> {
     roots
 }
 
+fn deepseek_harness_sessions_root(home: &Path) -> PathBuf {
+    if let Some(dsh_home) = std::env::var_os("DSH_HOME").filter(|path| !path.is_empty()) {
+        return PathBuf::from(dsh_home).join("sessions");
+    }
+    home.join(".dsh/sessions")
+}
+
 fn discover_candidates(roots: &[(Platform, PathBuf)]) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     for (platform, root) in roots {
         collect_files(root, root, &mut candidates, *platform, &mut seen);
     }
+    retain_highest_deepseek_harness_generations(&mut candidates);
+    candidates.sort_by(|left, right| {
+        left.platform
+            .slug()
+            .cmp(right.platform.slug())
+            .then_with(|| left.path.cmp(&right.path))
+    });
     candidates
+}
+
+fn retain_highest_deepseek_harness_generations(candidates: &mut Vec<Candidate>) {
+    let mut highest = HashMap::<PathBuf, u32>::new();
+    for candidate in candidates
+        .iter()
+        .filter(|candidate| candidate.platform == Platform::DeepSeekHarness)
+    {
+        let Some((generation, _)) = crate::deepseek_harness::filename_generation(&candidate.path)
+        else {
+            continue;
+        };
+        let Some(parent) = candidate.path.parent() else {
+            continue;
+        };
+        let entry = highest.entry(parent.to_path_buf()).or_insert(generation);
+        *entry = (*entry).max(generation);
+    }
+    candidates.retain(|candidate| {
+        if candidate.platform != Platform::DeepSeekHarness {
+            return true;
+        }
+        let Some((generation, _)) = crate::deepseek_harness::filename_generation(&candidate.path)
+        else {
+            return false;
+        };
+        candidate
+            .path
+            .parent()
+            .and_then(|parent| highest.get(parent))
+            .is_some_and(|highest| *highest == generation)
+    });
 }
 
 fn collect_files(
@@ -2563,6 +2864,11 @@ fn allowed_transcript_path(platform: Platform, root: &Path, path: &Path) -> bool
                         "history" | "cache" | "settings" | "database" | "databases"
                     )
                 })
+        }
+        Platform::DeepSeekHarness => {
+            components.len() == 3
+                && components.iter().all(|component| !component.is_empty())
+                && crate::deepseek_harness::filename_generation(path).is_some()
         }
         Platform::Generic => matches!(extension, Some("json" | "jsonl" | "ndjson")),
         Platform::All => false,
@@ -4355,5 +4661,841 @@ mod tests {
             )
             .contains("<integer>23</integer>")
         );
+    }
+
+    fn deepseek_harness_fixture_records() -> Vec<Value> {
+        let fixture = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/capture/deepseek-harness-v4.jsonl"),
+        )
+        .unwrap();
+        fixture
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+            .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+            .collect()
+    }
+
+    fn deepseek_harness_lines(records: &[Value]) -> Vec<u8> {
+        let mut output = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        output.push(b'\n');
+        output
+    }
+
+    fn deepseek_harness_zstd(bytes: &[u8], level: i32) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level).unwrap();
+        encoder.include_checksum(true).unwrap();
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn deepseek_harness_path(
+        root: &Path,
+        project: &str,
+        directory: &str,
+        filename: &str,
+    ) -> PathBuf {
+        let directory = root.join(project).join(directory);
+        fs::create_dir_all(&directory).unwrap();
+        directory.join(filename)
+    }
+
+    fn deepseek_harness_record(seq: u64, event_type: &str, data: Value) -> Value {
+        let mut event = json!({
+            "type": event_type,
+            "seq": seq,
+            "time": 1_790_000_000_000u64 + seq,
+            "data": data
+        });
+        if matches!(
+            event_type,
+            "user/message" | "assistant/message" | "tool/result"
+        ) {
+            event["surfaceOp"] = json!("append");
+        }
+        event
+    }
+
+    fn deepseek_harness_minimal_records(
+        id: &str,
+        first: &str,
+        second: bool,
+        title: Option<&str>,
+    ) -> Vec<Value> {
+        let mut records = vec![json!({
+            "type": "session",
+            "version": 4,
+            "id": id,
+            "createdAt": 1_790_000_000_000u64,
+            "cwd": "/workspace/minimal",
+            "isSeeded": false,
+            "delegationDepth": 0,
+            "agentPreset": "standard"
+        })];
+        let mut seq = 0;
+        records.push(deepseek_harness_record(
+            seq,
+            "user/message",
+            json!({
+                "role": "user",
+                "id": "u-1",
+                "content": [{"type": "text", "text": first}],
+                "source": {"kind": "user"}
+            }),
+        ));
+        seq += 1;
+        records.push(deepseek_harness_record(
+            seq,
+            "assistant/message",
+            json!({
+                "turn": 1,
+                "step": 1,
+                "message": {
+                    "id": "a-1",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "first answer"}],
+                    "source": {"kind": "model", "provider": "deepseek", "model": "deepseek-v4.1-flash"}
+                }
+            }),
+        ));
+        seq += 1;
+        if second {
+            records.push(deepseek_harness_record(
+                seq,
+                "user/message",
+                json!({
+                    "role": "user",
+                    "id": "u-2",
+                    "content": [{"type": "text", "text": "second question"}],
+                    "source": {"kind": "user"}
+                }),
+            ));
+            seq += 1;
+            records.push(deepseek_harness_record(
+                seq,
+                "assistant/message",
+                json!({
+                    "turn": 2,
+                    "step": 2,
+                    "message": {
+                        "id": "a-2",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "second answer"}],
+                        "source": {"kind": "model", "provider": "deepseek", "model": "deepseek-v4.1-flash"}
+                    }
+                }),
+            ));
+            seq += 1;
+        }
+        if let Some(title) = title {
+            records.push(deepseek_harness_record(
+                seq,
+                "session/title",
+                json!({"title": title, "messageSeqs": [0], "source": {"kind": "fallback"}}),
+            ));
+        }
+        records
+    }
+
+    #[test]
+    fn deepseek_harness_platform_aliases_are_scanner_only() {
+        for alias in ["deepseek-harness", "deepseek_harness", "dsh", "deepseek"] {
+            assert_eq!(
+                alias.parse::<Platform>().unwrap(),
+                Platform::DeepSeekHarness
+            );
+        }
+        assert_eq!(Platform::DeepSeekHarness.slug(), "deepseek-harness");
+        assert!(Platform::All.sources().contains(&Platform::DeepSeekHarness));
+        assert!(hook_targets(Platform::DeepSeekHarness, Path::new("/tmp/cryo-home")).is_empty());
+        assert!(
+            hook_targets(Platform::All, Path::new("/tmp/cryo-home"))
+                .iter()
+                .all(|target| target.profile.platform != Platform::DeepSeekHarness)
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_discovery_uses_canonical_highest_generation() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let high = deepseek_harness_path(
+            &root,
+            "--project--",
+            "session-high",
+            "session.v4.jsonl.zstd",
+        );
+        fs::write(&high, "placeholder").unwrap();
+        for lower in [
+            "session.jsonl.zstd",
+            "session.v3.jsonl",
+            "session.v2.jsonl.zstd",
+        ] {
+            fs::write(high.parent().unwrap().join(lower), "old").unwrap();
+        }
+
+        let raw = deepseek_harness_path(&root, "--project--", "session-raw", "session.v4.jsonl");
+        fs::write(&raw, "placeholder").unwrap();
+
+        let legacy =
+            deepseek_harness_path(&root, "--project--", "session-legacy", "session.jsonl.zstd");
+        fs::write(&legacy, "placeholder").unwrap();
+
+        let tie_plain =
+            deepseek_harness_path(&root, "--project--", "session-tie", "session.v4.jsonl");
+        fs::write(&tie_plain, "placeholder").unwrap();
+        let tie_zstd =
+            deepseek_harness_path(&root, "--project--", "session-tie", "session.v4.jsonl.zstd");
+        fs::write(&tie_zstd, "placeholder").unwrap();
+
+        let junk_dir = root.join("--project--/session-junk");
+        fs::create_dir_all(junk_dir.join("nested")).unwrap();
+        for junk in [
+            "session.v04.jsonl",
+            "session.v0.jsonl",
+            "session.v4.jsonl.tmp",
+            "session.lock",
+            "notes.jsonl",
+            "session.v4.jsonl.zstd.tmp",
+        ] {
+            fs::write(junk_dir.join(junk), "junk").unwrap();
+        }
+        fs::write(junk_dir.join("nested/session.v4.jsonl"), "too deep").unwrap();
+        let hidden = root.join(".hidden/session-hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(hidden.join("session.v4.jsonl"), "hidden").unwrap();
+
+        let candidates = discover_candidates(&[(Platform::DeepSeekHarness, root)]);
+        let paths = candidates
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 5, "{paths:?}");
+        assert!(paths.contains(&high));
+        assert!(paths.contains(&raw));
+        assert!(paths.contains(&legacy));
+        assert!(paths.contains(&tie_plain));
+        assert!(paths.contains(&tie_zstd));
+        assert!(!paths.iter().any(|path| path.ends_with("session.v3.jsonl")));
+        assert!(
+            !paths
+                .iter()
+                .any(|path| path.ends_with("session.v2.jsonl.zstd"))
+        );
+        assert!(!paths.iter().any(|path| path.ends_with("session.v04.jsonl")));
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.path.starts_with(&junk_dir))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_capture_imports_with_private_diagnostics() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let fixture = deepseek_harness_lines(&deepseek_harness_fixture_records());
+        let compressed = deepseek_harness_zstd(&fixture, 1);
+        let source = deepseek_harness_path(
+            &root,
+            "--Users-example-project--",
+            "session-deepseek-fixture-v4",
+            "session.v4.jsonl.zstd",
+        );
+        fs::write(&source, compressed).unwrap();
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root)];
+        let options = CaptureOptions::default();
+
+        let first = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(first.discovered_files, 1);
+        assert_eq!(first.discovered_by_platform["deepseek-harness"], 1);
+        assert_eq!(first.skipped_unstable, 1);
+        assert_eq!(first.imported_sessions, 0);
+
+        let second = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(second.stable_files, 1);
+        assert_eq!(second.imported_sessions, 1);
+        assert_eq!(second.failed_files, 0);
+        assert_eq!(second.extraction_metrics.len(), 1);
+        let metrics = second.extraction_metrics.values().next().unwrap();
+        assert_eq!(metrics["records_read"], 10);
+        assert_eq!(metrics["visible_messages_extracted"], 4);
+        assert_eq!(metrics["malformed_records"], 0);
+        assert_eq!(metrics["records_skipped_by_reason"]["opaque reasoning"], 1);
+
+        let storage = Storage::new(db.clone());
+        let sessions = storage.scan_all().unwrap();
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.source.as_deref(), Some("deepseek-harness"));
+        assert_eq!(session.title.as_deref(), Some("DeepSeek Harness capture"));
+        assert_eq!(session.model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(session.created_at, Some(1_797_708_291));
+        assert_eq!(session.messages.len(), 4);
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .map(|message| message.role.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                MessageRole::User,
+                MessageRole::Model,
+                MessageRole::Tool,
+                MessageRole::Model,
+            ]
+        );
+        assert_eq!(
+            session.messages[1].tool_calls.as_ref().unwrap()[0],
+            ToolCall {
+                name: "shell".into(),
+                arguments: r#"{"command":"pwd"}"#.into(),
+                id: Some("call-fixture".into()),
+            }
+        );
+        assert_eq!(session.messages[2].content, "/workspace/deepseek-app");
+        assert_eq!(
+            metadata_value(session, "platform_session_id").as_deref(),
+            Some("session-deepseek-fixture-v4")
+        );
+        assert_eq!(
+            metadata_value(session, "parser_version").as_deref(),
+            Some(crate::deepseek_harness::PARSER_VERSION)
+        );
+        assert_eq!(
+            metadata_value(session, "source_platform").as_deref(),
+            Some("deepseek-harness")
+        );
+        assert_eq!(
+            metadata_value(session, "source_provider").as_deref(),
+            Some("deepseek")
+        );
+        assert_eq!(
+            metadata_value(session, "source_cwd").as_deref(),
+            Some("/workspace/deepseek-app")
+        );
+        assert_eq!(metadata_u64(session, "capture_revision"), Some(1));
+        assert_eq!(metadata_u64(session, "records_read"), Some(10));
+        let metadata: Value = serde_json::from_str(&session.metadata_json).unwrap();
+        assert_eq!(metadata["is_seeded"], false);
+        assert_eq!(metadata["delegation_depth"], 0);
+        assert_eq!(metadata["records_skipped_by_reason"]["opaque reasoning"], 1);
+        assert_eq!(
+            metadata["records_skipped_by_reason"]["provider replay state"],
+            1
+        );
+        assert_eq!(
+            metadata["records_skipped_by_reason"]["system/developer prompts"],
+            1
+        );
+
+        let combined = format!(
+            "{}\n{}\n{}\n{}",
+            session.extract_full_text(),
+            session.metadata_json,
+            serde_json::to_string(&second).unwrap(),
+            serde_json::to_string(&metrics).unwrap()
+        );
+        for canary in [
+            "REASONING SECRET CANARY",
+            "STREAM SECRET CANARY",
+            "REPLAY SECRET CANARY",
+            "RAW RESPONSE SECRET CANARY",
+            "SYSTEM SECRET CANARY",
+            "HEADER SECRET CANARY",
+            "ATTACHMENT SECRET CANARY",
+        ] {
+            assert!(!combined.contains(canary), "{canary}");
+        }
+
+        let third = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(third.imported_sessions, 0);
+        assert!(third.skipped_unchanged >= 1);
+        assert_eq!(Storage::new(db).scan_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deepseek_harness_resume_title_and_recompression_keep_one_latest_revision() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let source = deepseek_harness_path(
+            &root,
+            "--project--",
+            "session-revisions",
+            "session.v4.jsonl.zstd",
+        );
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root)];
+        let options = CaptureOptions::default();
+
+        let first_records =
+            deepseek_harness_minimal_records("session-revisions", "first question", false, None);
+        fs::write(
+            &source,
+            deepseek_harness_zstd(&deepseek_harness_lines(&first_records), 1),
+        )
+        .unwrap();
+        run_with_roots(&db, &options, &roots).unwrap();
+        let imported = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(imported.imported_sessions, 1);
+        let session = &Storage::new(db.clone()).scan_all().unwrap()[0];
+        assert_eq!(session.title.as_deref(), Some("first question"));
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(metadata_u64(session, "capture_revision"), Some(1));
+
+        let resumed_records =
+            deepseek_harness_minimal_records("session-revisions", "first question", true, None);
+        fs::write(
+            &source,
+            deepseek_harness_zstd(&deepseek_harness_lines(&resumed_records), 1),
+        )
+        .unwrap();
+        assert_eq!(
+            run_with_roots(&db, &options, &roots)
+                .unwrap()
+                .skipped_unstable,
+            1
+        );
+        let resumed = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(resumed.imported_sessions, 1);
+        let sessions = Storage::new(db.clone()).scan_all().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].messages.len(), 4);
+        assert_eq!(metadata_u64(&sessions[0], "capture_revision"), Some(2));
+
+        let titled_records = deepseek_harness_minimal_records(
+            "session-revisions",
+            "first question",
+            true,
+            Some("Settled DeepSeek title"),
+        );
+        fs::write(
+            &source,
+            deepseek_harness_zstd(&deepseek_harness_lines(&titled_records), 1),
+        )
+        .unwrap();
+        run_with_roots(&db, &options, &roots).unwrap();
+        let titled = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(titled.imported_sessions, 1);
+        let sessions = Storage::new(db.clone()).scan_all().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].messages.len(), 4);
+        assert_eq!(sessions[0].title.as_deref(), Some("Settled DeepSeek title"));
+        assert_eq!(metadata_u64(&sessions[0], "capture_revision"), Some(3));
+
+        let level_one = deepseek_harness_zstd(&deepseek_harness_lines(&titled_records), 1);
+        let level_nineteen = deepseek_harness_zstd(&deepseek_harness_lines(&titled_records), 19);
+        assert_ne!(level_one, level_nineteen);
+        fs::write(&source, level_nineteen).unwrap();
+        assert_eq!(
+            run_with_roots(&db, &options, &roots)
+                .unwrap()
+                .skipped_unstable,
+            1
+        );
+        let recompressed = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(recompressed.imported_sessions, 0);
+        assert!(
+            recompressed
+                .candidates
+                .iter()
+                .any(|candidate| candidate.outcome == "unchanged"
+                    && candidate.reason.as_deref() == Some("duplicate already archived"))
+        );
+        let sessions = Storage::new(db).scan_all().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(metadata_u64(&sessions[0], "capture_revision"), Some(3));
+    }
+
+    #[test]
+    fn deepseek_harness_duplicate_copies_are_idempotent_and_conflicts_fail_closed() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let records =
+            deepseek_harness_minimal_records("session-copied", "same question", false, None);
+        let bytes = deepseek_harness_zstd(&deepseek_harness_lines(&records), 1);
+        let first_path = deepseek_harness_path(
+            &root,
+            "--project-a--",
+            "session-copied",
+            "session.v4.jsonl.zstd",
+        );
+        let second_path = deepseek_harness_path(
+            &root,
+            "--project-b--",
+            "session-copied",
+            "session.v4.jsonl.zstd",
+        );
+        fs::write(&first_path, &bytes).unwrap();
+        fs::write(&second_path, &bytes).unwrap();
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root.clone())];
+        let options = CaptureOptions::default();
+        run_with_roots(&db, &options, &roots).unwrap();
+        let duplicated = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(duplicated.imported_sessions, 1);
+        assert_eq!(duplicated.failed_files, 0);
+        assert_eq!(duplicated.skipped_unchanged, 1);
+        assert_eq!(Storage::new(db.clone()).scan_all().unwrap().len(), 1);
+        let third = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(third.imported_sessions, 0);
+        assert_eq!(Storage::new(db).scan_all().unwrap().len(), 1);
+
+        let conflict_dir = TempDir::new().unwrap();
+        let conflict_root = conflict_dir.path().join("sessions");
+        let first_path = deepseek_harness_path(
+            &conflict_root,
+            "--project-a--",
+            "session-conflict",
+            "session.v4.jsonl.zstd",
+        );
+        let second_path = deepseek_harness_path(
+            &conflict_root,
+            "--project-b--",
+            "session-conflict",
+            "session.v4.jsonl.zstd",
+        );
+        let different = deepseek_harness_minimal_records(
+            "session-conflict",
+            "different visible question",
+            false,
+            None,
+        );
+        fs::write(
+            &first_path,
+            deepseek_harness_zstd(
+                &deepseek_harness_lines(&deepseek_harness_minimal_records(
+                    "session-conflict",
+                    "original visible question",
+                    false,
+                    None,
+                )),
+                1,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &second_path,
+            deepseek_harness_zstd(&deepseek_harness_lines(&different), 1),
+        )
+        .unwrap();
+        let conflict_db = conflict_dir.path().join("db");
+        let conflict_roots = vec![(Platform::DeepSeekHarness, conflict_root)];
+        run_with_roots(&conflict_db, &options, &conflict_roots).unwrap();
+        let conflict = run_with_roots(&conflict_db, &options, &conflict_roots).unwrap();
+        assert_eq!(conflict.imported_sessions, 0);
+        assert_eq!(conflict.failed_files, 2);
+        assert_eq!(conflict.candidates.len(), 2);
+        assert!(conflict.candidates.iter().all(|candidate| {
+            candidate.outcome == "failed"
+                && candidate.reason.as_deref()
+                    == Some("conflicting sessions share the same capture ID")
+        }));
+        assert!(
+            Storage::new(conflict_db.clone())
+                .scan_all()
+                .unwrap()
+                .is_empty()
+        );
+        let state = load_state(&conflict_db).unwrap();
+        for file in state.files.values() {
+            assert!(file.captured_fingerprint.is_none());
+        }
+    }
+
+    #[test]
+    fn deepseek_harness_rejects_late_conflicting_copy_after_capture() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let original_path = deepseek_harness_path(
+            &root,
+            "--project-a--",
+            "session-late-conflict",
+            "session.v4.jsonl",
+        );
+        fs::write(
+            &original_path,
+            deepseek_harness_lines(&deepseek_harness_minimal_records(
+                "session-late-conflict",
+                "original visible question",
+                false,
+                None,
+            )),
+        )
+        .unwrap();
+
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root.clone())];
+        let options = CaptureOptions::default();
+        run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(
+            run_with_roots(&db, &options, &roots)
+                .unwrap()
+                .imported_sessions,
+            1
+        );
+
+        let conflicting_path = deepseek_harness_path(
+            &root,
+            "--project-b--",
+            "session-late-conflict",
+            "session.v4.jsonl",
+        );
+        fs::write(
+            &conflicting_path,
+            deepseek_harness_lines(&deepseek_harness_minimal_records(
+                "session-late-conflict",
+                "conflicting visible question",
+                false,
+                None,
+            )),
+        )
+        .unwrap();
+        run_with_roots(&db, &options, &roots).unwrap();
+        let conflict = run_with_roots(&db, &options, &roots).unwrap();
+
+        assert_eq!(conflict.imported_sessions, 0);
+        assert_eq!(conflict.failed_files, 1);
+        assert!(conflict.candidates.iter().any(|candidate| {
+            candidate.path == conflicting_path.to_string_lossy()
+                && candidate.outcome == "failed"
+                && candidate.reason.as_deref()
+                    == Some("conflicting sessions share the same capture ID")
+        }));
+        let sessions = Storage::new(db).scan_all().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].messages[0].content, "original visible question");
+        assert_eq!(metadata_u64(&sessions[0], "capture_revision"), Some(1));
+    }
+
+    #[test]
+    fn deepseek_harness_conflict_rolls_back_duplicate_candidates() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let duplicate_bytes = deepseek_harness_lines(&deepseek_harness_minimal_records(
+            "session-rollback",
+            "duplicate visible question",
+            false,
+            None,
+        ));
+        let first_path = deepseek_harness_path(
+            &root,
+            "--project-a--",
+            "session-rollback",
+            "session.v4.jsonl",
+        );
+        let second_path = deepseek_harness_path(
+            &root,
+            "--project-b--",
+            "session-rollback",
+            "session.v4.jsonl",
+        );
+        let conflict_path = deepseek_harness_path(
+            &root,
+            "--project-c--",
+            "session-rollback",
+            "session.v4.jsonl",
+        );
+        fs::write(&first_path, &duplicate_bytes).unwrap();
+        fs::write(&second_path, &duplicate_bytes).unwrap();
+        fs::write(
+            &conflict_path,
+            deepseek_harness_lines(&deepseek_harness_minimal_records(
+                "session-rollback",
+                "conflicting visible question",
+                false,
+                None,
+            )),
+        )
+        .unwrap();
+
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root.clone())];
+        let options = CaptureOptions::default();
+        run_with_roots(&db, &options, &roots).unwrap();
+        let conflict = run_with_roots(&db, &options, &roots).unwrap();
+
+        assert_eq!(conflict.imported_sessions, 0);
+        assert_eq!(conflict.failed_files, 3);
+        assert_eq!(conflict.candidates.len(), 3);
+        assert!(conflict.candidates.iter().all(|candidate| {
+            candidate.outcome == "failed"
+                && candidate.reason.as_deref()
+                    == Some("conflicting sessions share the same capture ID")
+        }));
+        assert!(Storage::new(db.clone()).scan_all().unwrap().is_empty());
+        let state = load_state(&db).unwrap();
+        assert!(
+            state
+                .files
+                .values()
+                .all(|file| file.captured_fingerprint.is_none())
+        );
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&conflict_path).unwrap();
+        let recovered = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(recovered.imported_sessions, 1);
+        let sessions = Storage::new(db).scan_all().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].messages[0].content,
+            "duplicate visible question"
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_rejects_oversize_file_before_reading_it() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let source_path =
+            deepseek_harness_path(&root, "--project--", "session-oversize", "session.v4.jsonl");
+        let file = fs::File::create(&source_path).unwrap();
+        file.set_len(crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root)];
+        let report = run_with_roots(&db, &CaptureOptions::default(), &roots).unwrap();
+        assert_eq!(report.imported_sessions, 0);
+        assert_eq!(report.failed_files, 0);
+        assert_eq!(report.skipped_unstable, 0);
+        assert_eq!(report.skipped_empty, 1);
+        assert_eq!(report.skipped_unsupported, 1);
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].outcome, "empty");
+        assert!(
+            report.candidates[0]
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("encoded byte limit"))
+        );
+        assert!(load_state(&db).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn deepseek_harness_skips_legacy_empty_and_subagents_and_isolates_corruption() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+
+        let valid = deepseek_harness_path(
+            &root,
+            "--project--",
+            "session-valid",
+            "session.v4.jsonl.zstd",
+        );
+        fs::write(
+            &valid,
+            deepseek_harness_zstd(
+                &deepseek_harness_lines(&deepseek_harness_fixture_records()),
+                1,
+            ),
+        )
+        .unwrap();
+
+        let corrupt = deepseek_harness_path(
+            &root,
+            "--project--",
+            "session-corrupt",
+            "session.v4.jsonl.zstd",
+        );
+        fs::write(&corrupt, b"not a Zstandard stream").unwrap();
+
+        let legacy =
+            deepseek_harness_path(&root, "--project--", "session-legacy", "session.jsonl.zstd");
+        fs::write(&legacy, b"legacy bytes are never guessed").unwrap();
+
+        let header_only = deepseek_harness_path(
+            &root,
+            "--project--",
+            "session-header-only",
+            "session.v4.jsonl",
+        );
+        let header = deepseek_harness_minimal_records("session-header-only", "unused", false, None)
+            .into_iter()
+            .next()
+            .unwrap();
+        fs::write(&header_only, format!("{header}\n")).unwrap();
+
+        let subagent =
+            deepseek_harness_path(&root, "--project--", "session-subagent", "session.v4.jsonl");
+        let mut delegated =
+            deepseek_harness_minimal_records("session-subagent", "delegated prompt", false, None);
+        delegated[0]["delegationDepth"] = json!(1);
+        fs::write(&subagent, deepseek_harness_lines(&delegated)).unwrap();
+
+        let unknown =
+            deepseek_harness_path(&root, "--project--", "session-unknown", "session.v4.jsonl");
+        let mut unknown_records =
+            deepseek_harness_minimal_records("session-unknown", "unused", false, None);
+        unknown_records.truncate(1);
+        unknown_records.push(deepseek_harness_record(
+            0,
+            "future/message",
+            json!({"role": "user", "content": "UNKNOWN EVENT CANARY"}),
+        ));
+        fs::write(&unknown, deepseek_harness_lines(&unknown_records)).unwrap();
+
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root)];
+        let options = CaptureOptions::default();
+        let first = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(first.discovered_files, 6);
+        assert_eq!(first.imported_sessions, 0);
+        let second = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(second.imported_sessions, 1);
+        assert_eq!(second.failed_files, 1);
+        assert_eq!(second.skipped_unsupported, 3);
+        assert_eq!(second.skipped_empty, 4);
+
+        let candidate = |needle: &str| {
+            second
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path.contains(needle))
+                .unwrap()
+        };
+        assert_eq!(
+            candidate("session-legacy").reason.as_deref(),
+            Some("unsupported DeepSeek Harness format generation v0")
+        );
+        assert_eq!(
+            candidate("session-header-only").reason.as_deref(),
+            Some("no visible conversation records")
+        );
+        assert!(
+            candidate("session-subagent")
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("subagent")
+        );
+        assert!(
+            candidate("session-unknown")
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("future/message")
+        );
+        assert_eq!(candidate("session-corrupt").outcome, "failed");
+        assert_eq!(
+            candidate("session-corrupt").reason.as_deref(),
+            Some("malformed transcript")
+        );
+        assert_eq!(candidate("session-valid").outcome, "imported");
+        assert_eq!(Storage::new(db.clone()).scan_all().unwrap().len(), 1);
+        let report_json = serde_json::to_string(&second).unwrap();
+        assert!(!report_json.contains("UNKNOWN EVENT CANARY"));
+        assert!(!report_json.contains("legacy bytes are never guessed"));
     }
 }
