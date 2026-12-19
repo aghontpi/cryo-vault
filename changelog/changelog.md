@@ -3,13 +3,39 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-20
+
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
 
 ### Added
 
-- **DeepSeek Harness capture:** Scanner-only automatic archival of local DeepSeek Harness v4 session logs in plain or compressed form. Capture selects the highest canonical generation, keeps visible user/model/tool turns with provenance, revisions resumed sessions, and excludes hidden reasoning, request and provider replay state, prompts, partial streams, and delegated subagent trees. Legacy v0–v3 logs are reported as unsupported without modification.
+- **DeepSeek Harness capture:** Scanner-only automatic archival of local DeepSeek Harness v4 session logs in plain or compressed form. Capture selects the highest canonical generation, keeps append-origin human user, model, and tool turns with provenance, revisions resumed sessions, and excludes hidden reasoning, request and provider replay state, system/developer prompts, injected context, replacement-origin surface records, partial streams, and delegated subagent trees. Legacy v0–v3 logs are reported as unsupported without modification.
 
-## [0.4.1] - Unreleased
+### Download
+
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.5.0/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
+
+| Platform | x64 viewer | ARM64 viewer |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.5.0-macos-x64` | `cryo-vault-ui-v0.5.0-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.5.0-linux-x64` | `cryo-vault-ui-v0.5.0-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.5.0-windows-x64.exe` | `cryo-vault-ui-v0.5.0-windows-arm64.exe` |
+
+### Verification
+
+Local validation passed: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (130 passed), `node --test tests/ui_search.test.mjs` (2 passed), `./scripts/capture-smoke-test.sh`, and `./scripts/docs-validation.sh`. The packaged Linux and Windows x64 viewers are smoke-tested in the release workflow. Runtime verification on native Intel Macs, Linux ARM64, and Windows ARM64 is pending.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.5.0.txt`.
+
+**Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.4.1...v0.5.0
+
+## [0.4.1] - 2026-12-09
 
 ***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
 
