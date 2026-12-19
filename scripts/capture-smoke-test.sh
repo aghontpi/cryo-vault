@@ -32,4 +32,20 @@ if ! "$cryo_bin" --db "$temp_dir/db" search "capture smoke marker" | grep -Fq "c
     exit 1
 fi
 
+mkdir -p "$temp_dir/dsh/sessions/--project--/session-deepseek-fixture-v4"
+cp "$repo_dir/tests/fixtures/capture/deepseek-harness-v4.jsonl" \
+    "$temp_dir/dsh/sessions/--project--/session-deepseek-fixture-v4/session.v4.jsonl"
+DSH_HOME="$temp_dir/dsh" \
+    "$cryo_bin" --db "$temp_dir/dsh-db" capture run \
+    --platform deepseek-harness --settle 0s --json >/dev/null
+
+if ! "$cryo_bin" --db "$temp_dir/dsh-db" search "DeepSeek visible response" | grep -Fq "capture-deepseek-harness-"; then
+    echo "capture smoke test: DeepSeek Harness session was not searchable" >&2
+    exit 1
+fi
+if "$cryo_bin" --db "$temp_dir/dsh-db" search "REASONING SECRET CANARY" | grep -Fq "capture-deepseek-harness-"; then
+    echo "capture smoke test: hidden DeepSeek Harness reasoning was archived" >&2
+    exit 1
+fi
+
 echo "capture smoke test: passed"

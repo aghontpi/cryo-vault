@@ -3,6 +3,12 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
+## [0.5.0] - Unreleased
+
+### Added
+
+- **DeepSeek Harness capture:** Scanner-only automatic archival of local DeepSeek Harness v4 session logs in plain or compressed form. Capture selects the highest canonical generation, keeps visible user/model/tool turns with provenance, revisions resumed sessions, and excludes hidden reasoning, request and provider replay state, prompts, partial streams, and delegated subagent trees. Legacy v0–v3 logs are reported as unsupported without modification.
+
 ## [0.4.1] - Unreleased
 
 ***Stable release for macOS, Linux, and Windows on x64 and ARM64.***

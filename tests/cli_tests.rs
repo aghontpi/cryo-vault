@@ -821,3 +821,109 @@ fn test_cli_reindex_cancel() {
         .success()
         .stdout(predicate::str::contains("Cancelled"));
 }
+
+#[test]
+fn test_cli_capture_deepseek_harness_and_private_diagnostics() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join(".cryo");
+    let dsh_home = temp_dir.path().join(".dsh");
+    let session_dir = dsh_home
+        .join("sessions")
+        .join("--Users-example-project--")
+        .join("session-deepseek-fixture-v4");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/capture/deepseek-harness-v4.jsonl");
+    std::fs::copy(fixture, session_dir.join("session.v4.jsonl")).unwrap();
+
+    let output = cryo_command(&db_path)
+        .env("DSH_HOME", &dsh_home)
+        .args([
+            "capture",
+            "run",
+            "--platform",
+            "deepseek-harness",
+            "--settle",
+            "0s",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["imported_sessions"], 1);
+    assert_eq!(report["failed_files"], 0);
+    assert_eq!(report["discovered_by_platform"]["deepseek-harness"], 1);
+    assert_eq!(report["candidates"][0]["outcome"], "imported");
+    for canary in [
+        "REASONING SECRET CANARY",
+        "STREAM SECRET CANARY",
+        "REPLAY SECRET CANARY",
+        "RAW RESPONSE SECRET CANARY",
+        "SYSTEM SECRET CANARY",
+        "HEADER SECRET CANARY",
+        "ATTACHMENT SECRET CANARY",
+    ] {
+        assert!(!stdout.contains(canary), "stdout leaked {canary}");
+        assert!(!stderr.contains(canary), "stderr leaked {canary}");
+    }
+
+    cryo_command(&db_path)
+        .env("DSH_HOME", &dsh_home)
+        .args(["show", "--diagnostics"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "source_platform: \"deepseek-harness\"",
+        ))
+        .stdout(predicate::str::contains(
+            "parser_version: \"capture-v3-deepseek-harness-v4\"",
+        ))
+        .stdout(predicate::str::contains("capture_revision: 1"))
+        .stdout(predicate::str::contains("records_read: 10"))
+        .stdout(predicate::str::contains("opaque reasoning"))
+        .stdout(predicate::str::contains("REASONING SECRET CANARY").not());
+
+    cryo_command(&db_path)
+        .args(["search", "DeepSeek visible response"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DeepSeek Harness capture"))
+        .stdout(predicate::str::contains("capture-deepseek-harness-"));
+    cryo_command(&db_path)
+        .args(["last", "1", "--source", "dsh"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DeepSeek Harness capture"))
+        .stdout(predicate::str::contains("Source: deepseek-harness"));
+    for hidden in [
+        "REASONING SECRET CANARY",
+        "STREAM SECRET CANARY",
+        "REPLAY SECRET CANARY",
+        "SYSTEM SECRET CANARY",
+        "HEADER SECRET CANARY",
+    ] {
+        cryo_command(&db_path)
+            .args(["search", hidden])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No matches found."));
+    }
+    cryo_command(&db_path)
+        .arg("stats")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Total Sessions:   1"));
+
+    let again = cryo_command(&db_path)
+        .env("DSH_HOME", &dsh_home)
+        .args(["capture", "run", "--platform", "dsh", "--json"])
+        .output()
+        .unwrap();
+    assert!(again.status.success());
+    let again_report: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again_report["imported_sessions"], 0);
+    assert_eq!(again_report["candidates"][0]["outcome"], "unchanged");
+}

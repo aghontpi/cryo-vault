@@ -23,7 +23,8 @@ The automatic path is deliberately split into two responsibilities:
 
 Hooks never parse transcript bodies and never write the archive. Codex has no
 native hook integration and is scanner-only. Generic import roots are opt-in
-through `CRYO_CAPTURE_IMPORT_ROOTS`.
+through `CRYO_CAPTURE_IMPORT_ROOTS`. DeepSeek Harness is also discovered
+without a lifecycle hook.
 
 ![Capture lifecycle](diagrams/capture-lifecycle.png)
 
@@ -60,12 +61,23 @@ client-owned schema.
 | Cursor | `~/.cursor/projects` | `sessionEnd` hook |
 | Gemini CLI | `~/.gemini/tmp` | `SessionEnd` hook |
 | Google Antigravity | `~/.gemini/antigravity-cli` plus read-only legacy roots | Named `Stop` hook |
+| DeepSeek Harness | `$DSH_HOME/sessions` (default `~/.dsh/sessions`) | Scanner-only |
 | Generic | Paths in `CRYO_CAPTURE_IMPORT_ROOTS` | None; always opt-in |
 
 The parsers retain visible user, model, system, and relevant tool context.
 Hidden reasoning, internal progress, and client UI noise are excluded. Invalid
 JSONL records may be skipped when valid visible turns remain; a source with no
 recoverable visible conversation is reported as a safe candidate outcome.
+
+DeepSeek Harness has a dedicated, fail-closed v4 parser rather than a generic
+text walker. Discovery considers only canonical session generations, selects
+the highest generation per session directory, and decodes plain JSONL or
+concatenated checksummed Zstandard frames with bounded resources. Only
+allowlisted visible recorded turns and metadata are normalized; hidden
+reasoning, provider replay state, model-request headers and schemas,
+system/developer prompts, partial streams, and delegated subagent sessions are
+excluded or reported with safe counters. Older generations are reported as
+unsupported and are never rewritten or guessed.
 
 ## Capture pipeline
 

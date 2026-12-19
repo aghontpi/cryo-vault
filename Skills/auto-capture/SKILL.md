@@ -8,16 +8,25 @@ version: 0.3.0
 
 Cryo Vault can collect local coding-agent transcripts at the default 23:00
 schedule. The collector supports Codex, Claude Code, GitHub Copilot CLI,
-Cursor, Gemini CLI, and Google Antigravity. Codex is scanner-only. Claude Code,
-Cursor, Gemini CLI, Copilot CLI, and Antigravity may use marked lifecycle hooks;
-those hooks only enqueue a lightweight hint and never parse or write transcript
-content.
+Cursor, Gemini CLI, Google Antigravity, and DeepSeek Harness. Codex and
+DeepSeek Harness are scanner-only. Claude Code, Cursor, Gemini CLI, Copilot
+CLI, and Antigravity may use marked lifecycle hooks; those hooks only enqueue a
+lightweight hint and never parse or write transcript content.
+
+DeepSeek Harness capture scans `$DSH_HOME/sessions` (default
+`~/.dsh/sessions`), selects the highest canonical v4 generation, and reads
+plain or compressed logs without changing them. It archives visible recorded
+turns and excludes hidden reasoning, request and replay state, prompts, and
+delegated subagent trees. Older v0–v3 logs are reported as unsupported. No
+DeepSeek Harness hook installation or profile edit is required.
 
 ## Choose one archival path
 
 When native capture is installed and can discover the current client's
 transcript, let it own the archive. Do not also call MCP `add_log` or `cryo add`
-for the same conversation: that creates a duplicate path.
+for the same conversation: that creates a duplicate path. The rule applies to
+DeepSeek Harness sessions too; its MCP integration is the manual alternative,
+not a second automatic collector.
 
 Use an explicit archive only when the client has no discoverable local
 transcript, native capture is not configured, or the user explicitly requests

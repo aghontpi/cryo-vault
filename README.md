@@ -19,7 +19,7 @@ hooks non-blocking and all data local.
 ## Features
 
 - Automatic local capture with provenance for Codex, Claude Code, GitHub
-  Copilot CLI, Cursor, Gemini CLI, and Google Antigravity.
+  Copilot CLI, Cursor, Gemini CLI, Google Antigravity, and DeepSeek Harness.
 - Explicit JSON, JSONL, and ChatGPT-export imports through `cryo add`.
 - Compressed segment storage with Bloom-filter and time-range indexes.
 - Resumable capture sessions, content deduplication, and latest-revision reads.
@@ -161,8 +161,8 @@ two-observation manual run. The scheduled collector never waits.
 The installer enables a native 23:00 local scheduler. Claude Code, Cursor,
 Gemini CLI, GitHub Copilot CLI, and Antigravity can additionally enqueue a
 small lifecycle hint; the hook does not parse or write transcript content.
-Codex is scanner-only. Generic imports are disabled unless
-`CRYO_CAPTURE_IMPORT_ROOTS` is explicitly set.
+Codex and DeepSeek Harness are scanner-only. Generic imports are disabled
+unless `CRYO_CAPTURE_IMPORT_ROOTS` is explicitly set.
 
 ```bash
 cryo capture run                         # scan all supported clients
@@ -185,12 +185,22 @@ cryo capture run --platform generic --settle 1s --verbose
 cryo search "a phrase from the transcript"
 ```
 
+DeepSeek Harness sessions are discovered under `$DSH_HOME/sessions` (default
+`~/.dsh/sessions`). Capture reads the current v4 log in plain or compressed
+form, selects the highest canonical generation in each session directory, and
+retains visible recorded user, model, and tool turns. Hidden reasoning,
+model-request state, provider replay state, system/developer prompts, partial
+streams, and delegated subagent trees are excluded. Older v0–v3 generations
+are reported as unsupported without modifying the source files. No additional
+DeepSeek Harness configuration is required after upgrading.
+
 The supported platform values are `codex`, `claude-code`, `copilot-cli`,
-`cursor`, `gemini-cli`, `antigravity`, and `generic`. Diagnostics include
-aggregate counters, platform counts, paths, and safe outcome reasons, never
-transcript message text. `cryo show --diagnostics` displays provenance and
-extraction metrics; `cryo audit provenance` identifies legacy sessions whose
-original source cannot be reconstructed.
+`cursor`, `gemini-cli`, `antigravity`, `deepseek-harness` (aliases `dsh` and
+`deepseek`), and `generic`. Diagnostics include aggregate counters, platform
+counts, paths, and safe outcome reasons, never transcript message text.
+`cryo show --diagnostics` displays provenance and extraction metrics;
+`cryo audit provenance` identifies legacy sessions whose original source cannot
+be reconstructed.
 
 Capture is duplicate-safe. A source session ID gives a stable capture ID; when
 there is no source ID, a normalized visible-content fingerprint prevents a
@@ -208,6 +218,8 @@ Use the direct CLI or MCP path when you have an explicit file, a client with no
 discoverable local transcript, or an immediate import is required. If native
 capture is configured and can discover the same transcript, do not also archive
 that conversation manually: choose one path to avoid duplicate records.
+This applies to DeepSeek Harness MCP sessions as well; when automatic capture
+is enabled there, use `add_log` only as the manual alternative.
 
 #### CLI commands
 
