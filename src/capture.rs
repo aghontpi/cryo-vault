@@ -351,6 +351,7 @@ fn run_once(
     let mut duplicate_owners = load_duplicate_owners(db_path)?;
     let mut imports = Vec::new();
     let mut pending_imports = HashMap::<String, (String, String, Option<String>)>::new();
+    let mut pending_duplicate_files = HashMap::<String, Vec<(String, Option<String>)>>::new();
     let mut conflicted_ids = HashSet::<String>::new();
     let mut duplicate_state_changed = false;
     let mut resolved_hint_paths = HashSet::new();
@@ -373,6 +374,21 @@ fn run_once(
             }
         };
         let size = metadata.len();
+        if candidate.platform == Platform::DeepSeekHarness
+            && size > crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64
+        {
+            report.skipped_empty += 1;
+            report.skipped_unsupported += 1;
+            add_candidate_report(
+                &mut report,
+                &candidate,
+                "empty",
+                Some("DeepSeek Harness transcript exceeds encoded byte limit".to_string()),
+                pass,
+                observer,
+            );
+            continue;
+        }
         let modified_at = metadata
             .modified()
             .ok()
@@ -551,22 +567,31 @@ fn run_once(
                 if *pending_fingerprint == session_fingerprint {
                     report.skipped_unchanged += 1;
                     duplicate_of_pending = true;
+                    let duplicates = pending_duplicate_files
+                        .entry(session.id.clone())
+                        .or_default();
+                    if !duplicates.iter().any(|(path, _)| path == &key) {
+                        duplicates.push((key.clone(), previously_captured.clone()));
+                    }
                     continue;
                 }
                 if let Some((_, first_key, previous_captured)) = pending_imports.remove(&session.id)
                 {
-                    if let Some(file_state) = state.files.get_mut(&first_key) {
-                        file_state.captured_fingerprint = previous_captured;
-                    }
-                    if let Some(first) = report
-                        .candidates
-                        .iter_mut()
-                        .find(|candidate| candidate.path == first_key)
-                    {
-                        first.outcome = "failed".to_string();
-                        first.reason =
-                            Some("conflicting sessions share the same capture ID".to_string());
-                        report.failed_files += 1;
+                    rollback_captured_candidate(
+                        &mut state,
+                        &mut report,
+                        &first_key,
+                        previous_captured,
+                    );
+                }
+                if let Some(duplicates) = pending_duplicate_files.remove(&session.id) {
+                    for (duplicate_key, previous_captured) in duplicates {
+                        rollback_captured_candidate(
+                            &mut state,
+                            &mut report,
+                            &duplicate_key,
+                            previous_captured,
+                        );
                     }
                 }
                 conflicted_ids.insert(session.id.clone());
@@ -589,6 +614,15 @@ fn run_once(
             if is_unchanged || duplicate_archived {
                 report.skipped_unchanged += 1;
             } else {
+                if existing.as_ref().is_some_and(|existing| {
+                    metadata_value(existing, "source_path")
+                        .is_some_and(|path| path != key && Path::new(&path).is_file())
+                }) {
+                    conflicted_ids.insert(session.id.clone());
+                    failed_reason =
+                        Some("conflicting sessions share the same capture ID".to_string());
+                    continue;
+                }
                 if let Some(existing) = existing.as_ref() {
                     if source_id.is_none() {
                         session.id = existing.id.clone();
@@ -686,6 +720,32 @@ fn run_once(
     }
     observer(CaptureEvent::PassCompleted { pass });
     Ok(report)
+}
+
+fn rollback_captured_candidate(
+    state: &mut CaptureState,
+    report: &mut CaptureReport,
+    key: &str,
+    previous_captured: Option<String>,
+) {
+    if let Some(file_state) = state.files.get_mut(key) {
+        file_state.captured_fingerprint = previous_captured;
+    }
+    let newly_failed = report
+        .candidates
+        .iter_mut()
+        .find(|candidate| candidate.path == key)
+        .is_some_and(|candidate| {
+            if candidate.outcome == "failed" {
+                return false;
+            }
+            candidate.outcome = "failed".to_string();
+            candidate.reason = Some("conflicting sessions share the same capture ID".to_string());
+            true
+        });
+    if newly_failed {
+        report.failed_files += 1;
+    }
 }
 
 fn add_candidate_report(
@@ -4647,12 +4707,19 @@ mod tests {
     }
 
     fn deepseek_harness_record(seq: u64, event_type: &str, data: Value) -> Value {
-        json!({
+        let mut event = json!({
             "type": event_type,
             "seq": seq,
             "time": 1_790_000_000_000u64 + seq,
             "data": data
-        })
+        });
+        if matches!(
+            event_type,
+            "user/message" | "assistant/message" | "tool/result"
+        ) {
+            event["surfaceOp"] = json!("append");
+        }
+        event
     }
 
     fn deepseek_harness_minimal_records(
@@ -4678,7 +4745,8 @@ mod tests {
             json!({
                 "role": "user",
                 "id": "u-1",
-                "content": [{"type": "text", "text": first}]
+                "content": [{"type": "text", "text": first}],
+                "source": {"kind": "user"}
             }),
         ));
         seq += 1;
@@ -4704,7 +4772,8 @@ mod tests {
                 json!({
                     "role": "user",
                     "id": "u-2",
-                    "content": [{"type": "text", "text": "second question"}]
+                    "content": [{"type": "text", "text": "second question"}],
+                    "source": {"kind": "user"}
                 }),
             ));
             seq += 1;
@@ -5141,6 +5210,177 @@ mod tests {
         for file in state.files.values() {
             assert!(file.captured_fingerprint.is_none());
         }
+    }
+
+    #[test]
+    fn deepseek_harness_rejects_late_conflicting_copy_after_capture() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let original_path = deepseek_harness_path(
+            &root,
+            "--project-a--",
+            "session-late-conflict",
+            "session.v4.jsonl",
+        );
+        fs::write(
+            &original_path,
+            deepseek_harness_lines(&deepseek_harness_minimal_records(
+                "session-late-conflict",
+                "original visible question",
+                false,
+                None,
+            )),
+        )
+        .unwrap();
+
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root.clone())];
+        let options = CaptureOptions::default();
+        run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(
+            run_with_roots(&db, &options, &roots)
+                .unwrap()
+                .imported_sessions,
+            1
+        );
+
+        let conflicting_path = deepseek_harness_path(
+            &root,
+            "--project-b--",
+            "session-late-conflict",
+            "session.v4.jsonl",
+        );
+        fs::write(
+            &conflicting_path,
+            deepseek_harness_lines(&deepseek_harness_minimal_records(
+                "session-late-conflict",
+                "conflicting visible question",
+                false,
+                None,
+            )),
+        )
+        .unwrap();
+        run_with_roots(&db, &options, &roots).unwrap();
+        let conflict = run_with_roots(&db, &options, &roots).unwrap();
+
+        assert_eq!(conflict.imported_sessions, 0);
+        assert_eq!(conflict.failed_files, 1);
+        assert!(conflict.candidates.iter().any(|candidate| {
+            candidate.path == conflicting_path.to_string_lossy()
+                && candidate.outcome == "failed"
+                && candidate.reason.as_deref()
+                    == Some("conflicting sessions share the same capture ID")
+        }));
+        let sessions = Storage::new(db).scan_all().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].messages[0].content, "original visible question");
+        assert_eq!(metadata_u64(&sessions[0], "capture_revision"), Some(1));
+    }
+
+    #[test]
+    fn deepseek_harness_conflict_rolls_back_duplicate_candidates() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let duplicate_bytes = deepseek_harness_lines(&deepseek_harness_minimal_records(
+            "session-rollback",
+            "duplicate visible question",
+            false,
+            None,
+        ));
+        let first_path = deepseek_harness_path(
+            &root,
+            "--project-a--",
+            "session-rollback",
+            "session.v4.jsonl",
+        );
+        let second_path = deepseek_harness_path(
+            &root,
+            "--project-b--",
+            "session-rollback",
+            "session.v4.jsonl",
+        );
+        let conflict_path = deepseek_harness_path(
+            &root,
+            "--project-c--",
+            "session-rollback",
+            "session.v4.jsonl",
+        );
+        fs::write(&first_path, &duplicate_bytes).unwrap();
+        fs::write(&second_path, &duplicate_bytes).unwrap();
+        fs::write(
+            &conflict_path,
+            deepseek_harness_lines(&deepseek_harness_minimal_records(
+                "session-rollback",
+                "conflicting visible question",
+                false,
+                None,
+            )),
+        )
+        .unwrap();
+
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root.clone())];
+        let options = CaptureOptions::default();
+        run_with_roots(&db, &options, &roots).unwrap();
+        let conflict = run_with_roots(&db, &options, &roots).unwrap();
+
+        assert_eq!(conflict.imported_sessions, 0);
+        assert_eq!(conflict.failed_files, 3);
+        assert_eq!(conflict.candidates.len(), 3);
+        assert!(conflict.candidates.iter().all(|candidate| {
+            candidate.outcome == "failed"
+                && candidate.reason.as_deref()
+                    == Some("conflicting sessions share the same capture ID")
+        }));
+        assert!(Storage::new(db.clone()).scan_all().unwrap().is_empty());
+        let state = load_state(&db).unwrap();
+        assert!(
+            state
+                .files
+                .values()
+                .all(|file| file.captured_fingerprint.is_none())
+        );
+
+        fs::remove_file(&first_path).unwrap();
+        fs::remove_file(&conflict_path).unwrap();
+        let recovered = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(recovered.imported_sessions, 1);
+        let sessions = Storage::new(db).scan_all().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].messages[0].content,
+            "duplicate visible question"
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_rejects_oversize_file_before_reading_it() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        let source_path =
+            deepseek_harness_path(&root, "--project--", "session-oversize", "session.v4.jsonl");
+        let file = fs::File::create(&source_path).unwrap();
+        file.set_len(crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::DeepSeekHarness, root)];
+        let report = run_with_roots(&db, &CaptureOptions::default(), &roots).unwrap();
+        assert_eq!(report.imported_sessions, 0);
+        assert_eq!(report.failed_files, 0);
+        assert_eq!(report.skipped_unstable, 0);
+        assert_eq!(report.skipped_empty, 1);
+        assert_eq!(report.skipped_unsupported, 1);
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].outcome, "empty");
+        assert!(
+            report.candidates[0]
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("encoded byte limit"))
+        );
+        assert!(load_state(&db).unwrap().files.is_empty());
     }
 
     #[test]

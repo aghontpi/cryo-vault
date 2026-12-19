@@ -15,10 +15,12 @@ lightweight hint and never parse or write transcript content.
 
 DeepSeek Harness capture scans `$DSH_HOME/sessions` (default
 `~/.dsh/sessions`), selects the highest canonical v4 generation, and reads
-plain or compressed logs without changing them. It archives visible recorded
-turns and excludes hidden reasoning, request and replay state, prompts, and
-delegated subagent trees. Older v0–v3 logs are reported as unsupported. No
-DeepSeek Harness hook installation or profile edit is required.
+plain or compressed logs without changing them. It archives append-origin,
+human user, model, and tool turns and excludes hidden reasoning, request and
+replay state, system/developer prompts, injected user-role context,
+replacement-origin surface events, and delegated subagent trees. Older v0–v3
+logs are reported as unsupported. No DeepSeek Harness hook installation or
+profile edit is required.
 
 ## Choose one archival path
 

@@ -188,8 +188,9 @@ cryo search "a phrase from the transcript"
 DeepSeek Harness sessions are discovered under `$DSH_HOME/sessions` (default
 `~/.dsh/sessions`). Capture reads the current v4 log in plain or compressed
 form, selects the highest canonical generation in each session directory, and
-retains visible recorded user, model, and tool turns. Hidden reasoning,
-model-request state, provider replay state, system/developer prompts, partial
+retains append-origin, human-recorded user, model, and tool turns. Hidden
+reasoning, model-request state, provider replay state, system/developer
+prompts, injected user-role context, replacement-origin surface events, partial
 streams, and delegated subagent trees are excluded. Older v0–v3 generations
 are reported as unsupported without modifying the source files. No additional
 DeepSeek Harness configuration is required after upgrading.

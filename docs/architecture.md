@@ -73,11 +73,12 @@ DeepSeek Harness has a dedicated, fail-closed v4 parser rather than a generic
 text walker. Discovery considers only canonical session generations, selects
 the highest generation per session directory, and decodes plain JSONL or
 concatenated checksummed Zstandard frames with bounded resources. Only
-allowlisted visible recorded turns and metadata are normalized; hidden
-reasoning, provider replay state, model-request headers and schemas,
-system/developer prompts, partial streams, and delegated subagent sessions are
-excluded or reported with safe counters. Older generations are reported as
-unsupported and are never rewritten or guessed.
+append-origin, human-authored user, model, and tool turns and allowlisted
+metadata are normalized; hidden reasoning, provider replay state,
+model-request headers and schemas, system/developer prompts, injected user-role
+context, replacement-origin surface events, partial streams, and delegated
+subagent sessions are excluded or reported with safe counters. Older
+generations are reported as unsupported and are never rewritten or guessed.
 
 ## Capture pipeline
 

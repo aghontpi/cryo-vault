@@ -17,7 +17,7 @@ use crate::schema::{MessageRole, MessageV1, ToolCall};
 pub(crate) const CURRENT_FORMAT_VERSION: u32 = 4;
 pub(crate) const PARSER_VERSION: &str = "capture-v3-deepseek-harness-v4";
 
-const MAX_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RECORDS: usize = 200_000;
@@ -434,11 +434,33 @@ fn apply_event(
     event_type: &str,
     object: &Map<String, Value>,
 ) -> Result<(), FlowError> {
+    if matches!(
+        event_type,
+        "user/message" | "assistant/message" | "tool/result"
+    ) && !is_append_surface_event(object)?
+    {
+        state.skipped("replacement-origin surface messages");
+        return Ok(());
+    }
+
     match event_type {
         "user/message" => {
             let data = event_data(object)?;
             if data.get("role").and_then(Value::as_str) != Some("user") {
                 return Err(FlowError::Malformed("user message has unexpected role"));
+            }
+            let source_kind = data
+                .get("source")
+                .and_then(Value::as_object)
+                .and_then(|source| source.get("kind"))
+                .and_then(Value::as_str)
+                .filter(|kind| !kind.is_empty())
+                .ok_or(FlowError::Malformed(
+                    "user message is missing a source kind",
+                ))?;
+            if source_kind != "user" {
+                state.skipped("injected user-role context");
+                return Ok(());
             }
             let (content, _) = visible_content(data.get("content"), false, state)?;
             if !content.is_empty() {
@@ -598,6 +620,29 @@ fn apply_event(
         }
     }
     Ok(())
+}
+
+fn is_append_surface_event(object: &Map<String, Value>) -> Result<bool, FlowError> {
+    match object.get("surfaceOp") {
+        Some(Value::String(operation)) if operation == "append" => Ok(true),
+        Some(Value::Object(operation))
+            if operation.get("op").and_then(Value::as_str) == Some("replace")
+                && operation
+                    .get("start")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|start| {
+                        operation
+                            .get("end")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|end| start <= end)
+                    }) =>
+        {
+            Ok(false)
+        }
+        _ => Err(FlowError::Malformed(
+            "surface message is missing a valid surfaceOp",
+        )),
+    }
 }
 
 fn event_data(object: &Map<String, Value>) -> Result<&Map<String, Value>, FlowError> {
@@ -800,12 +845,19 @@ mod tests {
     }
 
     fn event_json(seq: u64, event_type: &str, data: Value) -> Value {
-        json!({
+        let mut event = json!({
             "type": event_type,
             "seq": seq,
             "time": 1_797_708_292_000u64 + seq,
             "data": data
-        })
+        });
+        if matches!(
+            event_type,
+            "user/message" | "assistant/message" | "tool/result"
+        ) {
+            event["surfaceOp"] = json!("append");
+        }
+        event
     }
 
     fn lines(records: &[Value]) -> Vec<u8> {
@@ -1178,7 +1230,12 @@ mod tests {
         let user = event_json(
             0,
             "user/message",
-            json!({"role": "user", "content": [{"type": "text", "text": "hello"}], "id": "u1"}),
+            json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "hello"}],
+                "id": "u1",
+                "source": {"kind": "user"}
+            }),
         );
         let mut records = vec![valid_header.clone(), user.clone()];
         let mut text = lines(&records);
@@ -1201,6 +1258,21 @@ mod tests {
         let mut missing_time = user.clone();
         missing_time.as_object_mut().unwrap().remove("time");
         assert!(parse(path, &lines(&[valid_header.clone(), missing_time])).is_err());
+        let mut missing_surface = user.clone();
+        missing_surface.as_object_mut().unwrap().remove("surfaceOp");
+        assert!(parse(path, &lines(&[valid_header.clone(), missing_surface])).is_err());
+        let mut invalid_surface = user.clone();
+        invalid_surface["surfaceOp"] = json!("sideways");
+        assert!(parse(path, &lines(&[valid_header.clone(), invalid_surface])).is_err());
+        let mut invalid_replace = user.clone();
+        invalid_replace["surfaceOp"] = json!({"op": "replace", "start": 0});
+        assert!(parse(path, &lines(&[valid_header.clone(), invalid_replace])).is_err());
+        let mut missing_source = user.clone();
+        missing_source["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source");
+        assert!(parse(path, &lines(&[valid_header.clone(), missing_source])).is_err());
         let mut missing_type = user;
         missing_type.as_object_mut().unwrap().remove("type");
         assert!(parse(path, &lines(&[valid_header, missing_type])).is_err());
@@ -1255,7 +1327,12 @@ mod tests {
             event_json(
                 0,
                 "user/message",
-                json!({"role": "user", "content": [], "id": "u-empty"}),
+                json!({
+                    "role": "user",
+                    "content": [],
+                    "id": "u-empty",
+                    "source": {"kind": "user"}
+                }),
             ),
             event_json(
                 1,
@@ -1266,7 +1343,8 @@ mod tests {
                         {"type": "text", "text": "hello"},
                         {"type": "plugin:acme/widget", "payload": "UNKNOWN BLOCK CANARY"}
                     ],
-                    "id": "u1"
+                    "id": "u1",
+                    "source": {"kind": "user"}
                 }),
             ),
             event_json(
@@ -1310,6 +1388,174 @@ mod tests {
     }
 
     #[test]
+    fn skips_replacement_origin_surface_events() {
+        let path = Path::new("session.v4.jsonl");
+        let mut replacement_tool = event_json(
+            3,
+            "tool/result",
+            json!({
+                "message": {
+                    "role": "tool",
+                    "toolCallId": "call-1",
+                    "source": {"kind": "tool", "callId": "call-1"},
+                    "content": [{"type": "text", "text": "PRUNED RESULT CANARY"}],
+                    "isError": false,
+                    "id": "tool-replacement"
+                }
+            }),
+        );
+        replacement_tool["surfaceOp"] = json!({"op": "replace", "start": 2, "end": 2});
+        replacement_tool["sourceEventSeqs"] = json!([2]);
+
+        let mut checkpoint = event_json(
+            4,
+            "user/message",
+            json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "COMPACTION SUMMARY CANARY"}],
+                "id": "checkpoint",
+                "source": {"kind": "plugin", "plugin": "compact"}
+            }),
+        );
+        checkpoint["surfaceOp"] = json!({"op": "replace", "start": 0, "end": 3});
+        checkpoint["sourceEventSeqs"] = json!([0, 1, 2, 3]);
+
+        let records = vec![
+            header_json("session-replacements"),
+            event_json(
+                0,
+                "user/message",
+                json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "visible question"}],
+                    "id": "u-visible",
+                    "source": {"kind": "user"}
+                }),
+            ),
+            event_json(
+                1,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "id": "a-visible",
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "visible answer"},
+                            {
+                                "type": "tool-call",
+                                "id": "call-1",
+                                "name": "shell",
+                                "arguments": "{}"
+                            }
+                        ],
+                        "source": {
+                            "kind": "model",
+                            "provider": "deepseek",
+                            "model": "deepseek-v4.1-flash"
+                        }
+                    }
+                }),
+            ),
+            event_json(
+                2,
+                "tool/result",
+                json!({
+                    "message": {
+                        "role": "tool",
+                        "toolCallId": "call-1",
+                        "source": {"kind": "tool", "callId": "call-1"},
+                        "content": [{"type": "text", "text": "ORIGINAL RESULT CANARY"}],
+                        "isError": false,
+                        "id": "tool-original"
+                    }
+                }),
+            ),
+            replacement_tool,
+            checkpoint,
+        ];
+
+        let session = parsed_session(parse(path, &lines(&records)).unwrap());
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(session.messages[0].content, "visible question");
+        assert_eq!(session.messages[1].content, "visible answer");
+        assert_eq!(session.messages[2].content, "ORIGINAL RESULT CANARY");
+        assert_eq!(
+            session.skipped_by_reason["replacement-origin surface messages"],
+            2
+        );
+        let serialized = format!("{session:?}");
+        assert!(!serialized.contains("PRUNED RESULT CANARY"));
+        assert!(!serialized.contains("COMPACTION SUMMARY CANARY"));
+    }
+
+    #[test]
+    fn skips_injected_user_role_context() {
+        let path = Path::new("session.v4.jsonl");
+        let records = vec![
+            header_json("session-context"),
+            event_json(
+                0,
+                "user/message",
+                json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "RUNTIME CONTEXT CANARY"}],
+                    "id": "runtime-context",
+                    "source": {"kind": "runtime-context"}
+                }),
+            ),
+            event_json(
+                1,
+                "user/message",
+                json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "AGENT INSTRUCTIONS CANARY"}],
+                    "id": "agent-instructions",
+                    "source": {"kind": "agent-instructions"}
+                }),
+            ),
+            event_json(
+                2,
+                "user/message",
+                json!({
+                    "role": "user",
+                    "content": [{"type": "text", "text": "real prompt"}],
+                    "id": "u-human",
+                    "source": {"kind": "user"}
+                }),
+            ),
+            event_json(
+                3,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "id": "a-human",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "real answer"}],
+                        "source": {
+                            "kind": "model",
+                            "provider": "deepseek",
+                            "model": "deepseek-v4.1-flash"
+                        }
+                    }
+                }),
+            ),
+        ];
+
+        let session = parsed_session(parse(path, &lines(&records)).unwrap());
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].content, "real prompt");
+        assert_eq!(session.messages[1].content, "real answer");
+        assert_eq!(session.skipped_by_reason["injected user-role context"], 2);
+        let serialized = format!("{session:?}");
+        assert!(!serialized.contains("RUNTIME CONTEXT CANARY"));
+        assert!(!serialized.contains("AGENT INSTRUCTIONS CANARY"));
+    }
+
+    #[test]
     fn excludes_delegated_subagents_but_keeps_top_level_forks() {
         let path = Path::new("session.v4.jsonl");
         let mut delegated = header_json("session-child");
@@ -1317,7 +1563,12 @@ mod tests {
         let user = event_json(
             0,
             "user/message",
-            json!({"role": "user", "content": [{"type": "text", "text": "subtask"}], "id": "u"}),
+            json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "subtask"}],
+                "id": "u",
+                "source": {"kind": "user"}
+            }),
         );
         match parse(path, &lines(&[delegated, user.clone()])).unwrap() {
             DeepSeekOutcome::Unsupported(detail) => assert!(detail.contains("subagent")),
