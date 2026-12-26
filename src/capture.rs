@@ -1317,30 +1317,34 @@ fn parse_jsonl(
             }
         };
         let is_session_meta = value.get("type").and_then(Value::as_str) == Some("session_meta");
-        // A subagent's session_id can identify its parent. The rollout's
-        // session_meta.id identifies the rollout itself and must take priority.
-        if is_session_meta {
-            session_id = value
-                .get("payload")
-                .and_then(|payload| {
-                    find_string(
-                        payload,
-                        &[
-                            "id",
-                            "session_id",
-                            "sessionId",
-                            "conversation_id",
-                            "conversationId",
-                        ],
-                    )
-                })
-                .or(session_id);
-        } else if session_id.is_none() {
-            session_id = find_string(
+        session_id = session_id.or_else(|| {
+            find_string(
                 &value,
-                &["session_id", "sessionId", "conversation_id", "conversationId"],
-            );
-        }
+                &[
+                    "session_id",
+                    "sessionId",
+                    "conversation_id",
+                    "conversationId",
+                ],
+            )
+            .or_else(|| {
+                is_session_meta
+                    .then(|| value.get("payload"))
+                    .flatten()
+                    .and_then(|payload| {
+                        find_string(
+                            payload,
+                            &[
+                                "session_id",
+                                "sessionId",
+                                "conversation_id",
+                                "conversationId",
+                                "id",
+                            ],
+                        )
+                    })
+            })
+        });
         model = model.or_else(|| {
             find_string(&value, &["model", "model_name", "modelName"]).or_else(|| {
                 is_session_meta
@@ -1729,8 +1733,26 @@ fn parse_codex_jsonl(
     let mut created_at = None;
     for value in records {
         let is_session_meta = value.get("type").and_then(Value::as_str) == Some("session_meta");
-        session_id = session_id.or_else(|| {
-            find_string(
+        // A subagent's session_id can identify its parent. The rollout's
+        // session_meta.id identifies the rollout itself and must take priority.
+        if is_session_meta {
+            session_id = value
+                .get("payload")
+                .and_then(|payload| {
+                    find_string(
+                        payload,
+                        &[
+                            "id",
+                            "session_id",
+                            "sessionId",
+                            "conversation_id",
+                            "conversationId",
+                        ],
+                    )
+                })
+                .or(session_id);
+        } else if session_id.is_none() {
+            session_id = find_string(
                 &value,
                 &[
                     "session_id",
@@ -1738,25 +1760,8 @@ fn parse_codex_jsonl(
                     "conversation_id",
                     "conversationId",
                 ],
-            )
-            .or_else(|| {
-                is_session_meta
-                    .then(|| value.get("payload"))
-                    .flatten()
-                    .and_then(|payload| {
-                        find_string(
-                            payload,
-                            &[
-                                "session_id",
-                                "sessionId",
-                                "conversation_id",
-                                "conversationId",
-                                "id",
-                            ],
-                        )
-                    })
-            })
-        });
+            );
+        }
         model = model.or_else(|| {
             find_string(&value, &["model", "model_name", "modelName"]).or_else(|| {
                 is_session_meta
@@ -3908,8 +3913,16 @@ mod tests {
             .iter()
             .filter_map(|session| metadata_value(session, "platform_session_id"))
             .collect::<HashSet<_>>();
-        assert_eq!(ids, HashSet::from(["parent".to_string(), "child".to_string()]));
-        assert_eq!(run_with_roots(&db, &options, &roots).unwrap().imported_sessions, 0);
+        assert_eq!(
+            ids,
+            HashSet::from(["parent".to_string(), "child".to_string()])
+        );
+        assert_eq!(
+            run_with_roots(&db, &options, &roots)
+                .unwrap()
+                .imported_sessions,
+            0
+        );
     }
 
     #[test]
