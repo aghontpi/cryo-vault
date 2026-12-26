@@ -1733,8 +1733,26 @@ fn parse_codex_jsonl(
     let mut created_at = None;
     for value in records {
         let is_session_meta = value.get("type").and_then(Value::as_str) == Some("session_meta");
-        session_id = session_id.or_else(|| {
-            find_string(
+        // A subagent's session_id can identify its parent. The rollout's
+        // session_meta.id identifies the rollout itself and must take priority.
+        if is_session_meta {
+            session_id = value
+                .get("payload")
+                .and_then(|payload| {
+                    find_string(
+                        payload,
+                        &[
+                            "id",
+                            "session_id",
+                            "sessionId",
+                            "conversation_id",
+                            "conversationId",
+                        ],
+                    )
+                })
+                .or(session_id);
+        } else if session_id.is_none() {
+            session_id = find_string(
                 &value,
                 &[
                     "session_id",
@@ -1742,25 +1760,8 @@ fn parse_codex_jsonl(
                     "conversation_id",
                     "conversationId",
                 ],
-            )
-            .or_else(|| {
-                is_session_meta
-                    .then(|| value.get("payload"))
-                    .flatten()
-                    .and_then(|payload| {
-                        find_string(
-                            payload,
-                            &[
-                                "session_id",
-                                "sessionId",
-                                "conversation_id",
-                                "conversationId",
-                                "id",
-                            ],
-                        )
-                    })
-            })
-        });
+            );
+        }
         model = model.or_else(|| {
             find_string(&value, &["model", "model_name", "modelName"]).or_else(|| {
                 is_session_meta
@@ -3869,6 +3870,58 @@ mod tests {
                 .unwrap()
                 .skipped_unchanged
                 > 0
+        );
+    }
+
+    #[test]
+    fn codex_subagent_uses_its_own_rollout_id() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("sessions");
+        fs::create_dir_all(&root).unwrap();
+        for (name, id, source) in [
+            ("rollout-parent.jsonl", "parent", json!("vscode")),
+            (
+                "rollout-child.jsonl",
+                "child",
+                json!({"subagent": {"other": "guardian"}}),
+            ),
+        ] {
+            let records = [
+                json!({"type": "session_meta", "payload": {
+                    "id": id, "session_id": "parent", "source": source
+                }}),
+                json!({"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": id
+                }}),
+            ];
+            let input = records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(root.join(name), input).unwrap();
+        }
+        let db = dir.path().join("db");
+        let roots = vec![(Platform::Codex, root)];
+        let options = CaptureOptions::default();
+        run_with_roots(&db, &options, &roots).unwrap();
+        let report = run_with_roots(&db, &options, &roots).unwrap();
+        assert_eq!(report.failed_files, 0);
+        assert_eq!(report.imported_sessions, 2);
+        let sessions = Storage::new(db.clone()).scan_all().unwrap();
+        let ids = sessions
+            .iter()
+            .filter_map(|session| metadata_value(session, "platform_session_id"))
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            ids,
+            HashSet::from(["parent".to_string(), "child".to_string()])
+        );
+        assert_eq!(
+            run_with_roots(&db, &options, &roots)
+                .unwrap()
+                .imported_sessions,
+            0
         );
     }
 

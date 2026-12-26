@@ -3,6 +3,57 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
+## [0.5.1] - 2026-12-27
+
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
+
+### Fixes
+
+- **Codex capture:** Use each rollout's own session metadata ID when a subagent carries its parent's session ID. Parent and subagent transcripts no longer collide.
+- **DeepSeek Harness capture:** Accept sequence-named replacement bounds (`startSeq` and `endSeq`) while continuing to exclude replacement-origin messages.
+
+### Download
+
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.5.1/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
+
+#### CLI
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-v0.5.1-macos-x64` | `cryo-vault-v0.5.1-macos-arm64` |
+| Linux | `cryo-vault-v0.5.1-linux-x64` | `cryo-vault-v0.5.1-linux-arm64` |
+| Windows | `cryo-vault-v0.5.1-windows-x64.exe` | `cryo-vault-v0.5.1-windows-arm64.exe` |
+
+#### MCP server
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-mcp-v0.5.1-macos-x64` | `cryo-vault-mcp-v0.5.1-macos-arm64` |
+| Linux | `cryo-vault-mcp-v0.5.1-linux-x64` | `cryo-vault-mcp-v0.5.1-linux-arm64` |
+| Windows | `cryo-vault-mcp-v0.5.1-windows-x64.exe` | `cryo-vault-mcp-v0.5.1-windows-arm64.exe` |
+
+#### Viewer
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.5.1-macos-x64` | `cryo-vault-ui-v0.5.1-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.5.1-linux-x64` | `cryo-vault-ui-v0.5.1-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.5.1-windows-x64.exe` | `cryo-vault-ui-v0.5.1-windows-arm64.exe` |
+
+### Verification
+
+Regression tests cover Codex parent and subagent identity and DeepSeek replacement bounds. The release workflow runs the test suite and packaged viewer smoke tests.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.5.1.txt`.
+
+**Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.5.0...v0.5.1
+
 ## [0.5.0] - 2026-12-20
 
 ***Stable release for macOS, Linux, and Windows on x64 and ARM64.***

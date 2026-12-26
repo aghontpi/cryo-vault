@@ -627,15 +627,15 @@ fn is_append_surface_event(object: &Map<String, Value>) -> Result<bool, FlowErro
         Some(Value::String(operation)) if operation == "append" => Ok(true),
         Some(Value::Object(operation))
             if operation.get("op").and_then(Value::as_str) == Some("replace")
-                && operation
-                    .get("start")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|start| {
+                && [("start", "end"), ("startSeq", "endSeq")].iter().any(
+                    |(start_key, end_key)| {
                         operation
-                            .get("end")
+                            .get(*start_key)
                             .and_then(Value::as_u64)
-                            .is_some_and(|end| start <= end)
-                    }) =>
+                            .zip(operation.get(*end_key).and_then(Value::as_u64))
+                            .is_some_and(|(start, end)| start <= end)
+                    },
+                ) =>
         {
             Ok(false)
         }
@@ -1385,6 +1385,58 @@ mod tests {
         assert_eq!(session.skipped_by_reason["opaque reasoning"], 1);
         assert_eq!(session.skipped_by_reason["unknown content blocks"], 1);
         assert!(!format!("{session:?}").contains("UNKNOWN BLOCK CANARY"));
+    }
+
+    #[test]
+    fn accepts_sequence_named_replacement_bounds_without_archiving_replacements() {
+        let path = Path::new("session.v4.jsonl");
+        let mut replacement = event_json(
+            1,
+            "user/message",
+            json!({"role": "user", "content": [{"type": "text", "text": "replacement"}],
+                "id": "replaced", "source": {"kind": "user"}}),
+        );
+        replacement["surfaceOp"] = json!({"op": "replace", "startSeq": 0, "endSeq": 0});
+        let records = vec![
+            header_json("session-sequence-bounds"),
+            event_json(
+                0,
+                "user/message",
+                json!({
+                    "role": "user", "content": [{"type": "text", "text": "original"}],
+                    "id": "original", "source": {"kind": "user"}
+                }),
+            ),
+            replacement.clone(),
+        ];
+        let DeepSeekOutcome::Session(session) = parse(path, &lines(&records)).unwrap() else {
+            panic!("expected a session");
+        };
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.messages[0].content, "original");
+        assert_eq!(
+            session.skipped_by_reason["replacement-origin surface messages"],
+            1
+        );
+
+        for bounds in [
+            json!({"op": "replace", "startSeq": 2, "endSeq": 1}),
+            json!({"op": "replace", "startSeq": 0}),
+            json!({"op": "replace", "startSeq": "0", "endSeq": 1}),
+        ] {
+            replacement["surfaceOp"] = bounds;
+            assert!(
+                parse(
+                    path,
+                    &lines(&[
+                        header_json("invalid-bounds"),
+                        event_json(0, "session/end-seed", json!({})),
+                        replacement.clone()
+                    ])
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
