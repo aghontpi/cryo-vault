@@ -66,7 +66,25 @@ Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.5.1.txt`.
 
 Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.5.0/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
 
-| Platform | x64 viewer | ARM64 viewer |
+#### CLI
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-v0.5.0-macos-x64` | `cryo-vault-v0.5.0-macos-arm64` |
+| Linux | `cryo-vault-v0.5.0-linux-x64` | `cryo-vault-v0.5.0-linux-arm64` |
+| Windows | `cryo-vault-v0.5.0-windows-x64.exe` | `cryo-vault-v0.5.0-windows-arm64.exe` |
+
+#### MCP server
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-mcp-v0.5.0-macos-x64` | `cryo-vault-mcp-v0.5.0-macos-arm64` |
+| Linux | `cryo-vault-mcp-v0.5.0-linux-x64` | `cryo-vault-mcp-v0.5.0-linux-arm64` |
+| Windows | `cryo-vault-mcp-v0.5.0-windows-x64.exe` | `cryo-vault-mcp-v0.5.0-windows-arm64.exe` |
+
+#### Viewer
+
+| Platform | x64 | ARM64 |
 | --- | --- | --- |
 | macOS | `cryo-vault-ui-v0.5.0-macos-x64` | `cryo-vault-ui-v0.5.0-macos-arm64` |
 | Linux | `cryo-vault-ui-v0.5.0-linux-x64` | `cryo-vault-ui-v0.5.0-linux-arm64` |
