@@ -3,6 +3,56 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
+## [0.5.2] - 2026-12-28
+
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
+
+### Fixes
+
+- **macOS capture:** Run the nightly collector through the system shell so launchd can start the unsigned release binary.
+
+### Download
+
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.5.2/README.md#install-a-release) to install or upgrade the CLI and MCP server. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
+
+#### CLI
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-v0.5.2-macos-x64` | `cryo-vault-v0.5.2-macos-arm64` |
+| Linux | `cryo-vault-v0.5.2-linux-x64` | `cryo-vault-v0.5.2-linux-arm64` |
+| Windows | `cryo-vault-v0.5.2-windows-x64.exe` | `cryo-vault-v0.5.2-windows-arm64.exe` |
+
+#### MCP server
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-mcp-v0.5.2-macos-x64` | `cryo-vault-mcp-v0.5.2-macos-arm64` |
+| Linux | `cryo-vault-mcp-v0.5.2-linux-x64` | `cryo-vault-mcp-v0.5.2-linux-arm64` |
+| Windows | `cryo-vault-mcp-v0.5.2-windows-x64.exe` | `cryo-vault-mcp-v0.5.2-windows-arm64.exe` |
+
+#### Viewer
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.5.2-macos-x64` | `cryo-vault-ui-v0.5.2-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.5.2-linux-x64` | `cryo-vault-ui-v0.5.2-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.5.2-windows-x64.exe` | `cryo-vault-ui-v0.5.2-windows-arm64.exe` |
+
+### Verification
+
+The LaunchAgent command has a regression test for the shell wrapper and its arguments. `cargo fmt --all -- --check` and `cargo test --locked --offline` passed locally. Release CI builds all supported platform targets and smoke-tests packaged viewers.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.5.2.txt`.
+
+**Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.5.1...v0.5.2
+
 ## [0.5.1] - 2026-12-27
 
 ***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
