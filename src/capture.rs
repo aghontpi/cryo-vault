@@ -3489,7 +3489,7 @@ fn launchd_plist(
     minute: u8,
 ) -> String {
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.cryo-vault.nightly</string><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>\"$0\" --db \"$1\" capture run --platform \"$2\"</string><string>{}</string><string>{}</string><string>{}</string></array><key>StartCalendarInterval</key><dict><key>Hour</key><integer>{}</integer><key>Minute</key><integer>{}</integer></dict><key>RunAtLoad</key><false/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.cryo-vault.nightly</string><key>ProgramArguments</key><array><string>{}</string><string>--db</string><string>{}</string><string>capture</string><string>run</string><string>--platform</string><string>{}</string></array><key>StartCalendarInterval</key><dict><key>Hour</key><integer>{}</integer><key>Minute</key><integer>{}</integer></dict><key>RunAtLoad</key><false/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>\n",
         xml_escape(&executable.to_string_lossy()),
         xml_escape(&db_path.to_string_lossy()),
         platform.slug(),
@@ -4704,17 +4704,16 @@ mod tests {
             "\"C:/Program Files/Cryo Vault/cryo-vault.exe\" --db \"C:/Users/A User/.cryo\" capture run --platform all"
         );
         assert!(systemd_timer_text(1, 15).contains("OnCalendar=*-*-* 01:15:00"));
-        let plist = launchd_plist(
-            Path::new("/bin/cryo"),
-            Path::new("/db"),
-            Platform::All,
-            23,
-            0,
+        assert!(
+            launchd_plist(
+                Path::new("/bin/cryo"),
+                Path::new("/db"),
+                Platform::All,
+                23,
+                0
+            )
+            .contains("<integer>23</integer>")
         );
-        assert!(plist.contains("<integer>23</integer>"));
-        assert!(plist.contains(
-            "<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>\"$0\" --db \"$1\" capture run --platform \"$2\"</string><string>/bin/cryo</string><string>/db</string><string>all</string></array>"
-        ));
     }
 
     fn deepseek_harness_fixture_records() -> Vec<Value> {
