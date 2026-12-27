@@ -2,7 +2,7 @@
 
 # Cryo Vault
 
-Local, searchable storage for conversations from people and coding agents.
+**Find the conversation. Remember why.**
 
 <p>
   <a href="https://github.com/aghontpi/cryo-vault/releases"><img src="https://img.shields.io/github/v/release/aghontpi/cryo-vault?style=flat-square&label=release" alt="release"></a>
@@ -11,10 +11,24 @@ Local, searchable storage for conversations from people and coding agents.
 
 </div>
 
-Cryo Vault is a compact Rust CLI and MCP server for archiving text
-conversations. The current release also discovers local coding-agent
-transcripts through a default-on nightly collector, while keeping lifecycle
-hooks non-blocking and all data local.
+Cryo Vault is a searchable archive of your AI conversations that lives on your computer, highly compressed to minimize storage space, and does not require a cloud service or account.
+
+Ever remembered a decision you made with a coding agent but forgotten which chat it was in? Cryo Vault brings conversations from tools like Codex, Claude Code, Opencode, Antigravity, Deepseek harness.. cursor..etc together so you can search for a phrase and read the original discussion.
+
+By default, Cryo Vault saves conversations from supported coding tools every night at 11 pm local time. You can also import your ChatGPT export. You can search from the terminal, browse conversations in a [local browser viewer](#local-conversation-viewer), or give a coding agent access to your archive through [MCP](#mcp-server).
+
+## Try it in three steps
+
+1. [Install Cryo Vault](#install-a-release) on macOS, Linux, or Windows.
+2. Run `cryo capture run` to collect existing conversations right away.
+3. Search for a word or phrase you remember, then open a conversation using its ID.
+
+   ```bash
+   cryo search "retry"
+   cryo show <session-id>
+   ```
+
+   Replace `retry` with your search term and `<session-id>` with an ID from the search results.
 
 ## Features
 
