@@ -281,6 +281,7 @@ jobs:
               print "```"
             }
           ' release-notes/release-notes.md > draft-notes.md
+          bash scripts/validate-release-notes.sh draft-notes.md "dist/SHA256SUMS-$TAG.txt"
           if gh release view "$TAG" --json isDraft,targetCommitish > draft-state.json 2>/dev/null; then
             if ! jq -e --arg sha "$SHA" '.isDraft and .targetCommitish == $sha' draft-state.json >/dev/null; then
               echo "Release $TAG must be a draft targeting the validated main commit $SHA." >&2
@@ -327,5 +328,7 @@ jobs:
             exit 1
           fi
           bash scripts/validate-release-bundle.sh dist "$TAG"
+          gh release view "$TAG" --json body --jq .body > release-body.md
+          bash scripts/validate-release-notes.sh release-body.md "dist/SHA256SUMS-$TAG.txt"
           title="$TAG - ($(LC_ALL=C TZ=Asia/Kolkata date '+%b %-d, %Y'))"
           gh release edit "$TAG" --title "$title" --draft=false --latest
