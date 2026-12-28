@@ -3,6 +3,64 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
+## [0.5.3] - 2026-12-28
+
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
+
+### Added
+
+- **Installer verification:** Check file and stdin entrypoints, and ensure the installer default matches the crate release version.
+
+### Updates
+
+- **Installer release selection:** Set the default install version to v0.5.3 and validate it against the packaged version.
+
+### Fixes
+
+- **macOS/Linux installer:** Handle Bash invocation from stdin without an unbound `BASH_SOURCE[0]` error.
+
+### Download
+
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.5.3/README.md#install-a-release) to install or upgrade the CLI and MCP server. The installer defaults to v0.5.3. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
+
+#### CLI
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-v0.5.3-macos-x64` | `cryo-vault-v0.5.3-macos-arm64` |
+| Linux | `cryo-vault-v0.5.3-linux-x64` | `cryo-vault-v0.5.3-linux-arm64` |
+| Windows | `cryo-vault-v0.5.3-windows-x64.exe` | `cryo-vault-v0.5.3-windows-arm64.exe` |
+
+#### MCP server
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-mcp-v0.5.3-macos-x64` | `cryo-vault-mcp-v0.5.3-macos-arm64` |
+| Linux | `cryo-vault-mcp-v0.5.3-linux-x64` | `cryo-vault-mcp-v0.5.3-linux-arm64` |
+| Windows | `cryo-vault-mcp-v0.5.3-windows-x64.exe` | `cryo-vault-mcp-v0.5.3-windows-arm64.exe` |
+
+#### Viewer
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.5.3-macos-x64` | `cryo-vault-ui-v0.5.3-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.5.3-linux-x64` | `cryo-vault-ui-v0.5.3-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.5.3-windows-x64.exe` | `cryo-vault-ui-v0.5.3-windows-arm64.exe` |
+
+### Verification
+
+The installer smoke test covers direct and stdin-based invocation and checks that the installer default matches the crate version. Release CI builds all supported platform targets and smoke-tests packaged viewers.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.5.3.txt`.
+
+**Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.5.2...v0.5.3
+
 ## [0.5.2] - 2026-12-28
 
 ***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
