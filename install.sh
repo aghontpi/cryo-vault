@@ -27,7 +27,7 @@ set -euo pipefail
 # Config
 # ---------------------------------------------------------------------------
 
-DEFAULT_VERSION="v0.3.0"
+DEFAULT_VERSION="v0.5.3"
 GITHUB_REPO="aghontpi/cryo-vault"
 DEFAULT_PREFIX="${HOME}/.cryo-vault"
 
@@ -42,7 +42,12 @@ SOURCE_OVERRIDE=""   # empty = auto, "local" or "github" forces
 PATH_MARKER_BEGIN="# >>> cryo-vault >>>"
 PATH_MARKER_END="# <<< cryo-vault <<<"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+if [ -n "$SCRIPT_SOURCE" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")" >/dev/null 2>&1 && pwd)"
+else
+    SCRIPT_DIR=""
+fi
 
 # ---------------------------------------------------------------------------
 # Pretty output
