@@ -17,6 +17,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Check formatting
         run: cargo fmt --check
+      - name: Test installer entrypoints and release version
+        run: bash scripts/installer-smoke-test.sh
       - name: Run tests
         run: cargo test
       - name: Test viewer search

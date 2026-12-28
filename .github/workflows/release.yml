@@ -46,6 +46,7 @@ jobs:
             echo "Tag $tag must match Cargo.toml version v$version." >&2
             exit 1
           fi
+          bash scripts/installer-smoke-test.sh
           if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Tag must be a stable SemVer value in vX.Y.Z form." >&2
             exit 1
