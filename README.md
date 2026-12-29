@@ -33,7 +33,8 @@ By default, Cryo Vault saves conversations from supported coding tools every nig
 ## Features
 
 - Automatic local capture with provenance for Codex, Claude Code, GitHub
-  Copilot CLI, Cursor, Gemini CLI, Google Antigravity, and DeepSeek Harness.
+  Copilot CLI, Cursor, Gemini CLI, Google Antigravity, DeepSeek Harness, and
+  OpenCode.
 - Explicit JSON, JSONL, and ChatGPT-export imports through `cryo add`.
 - Compressed segment storage with Bloom-filter and time-range indexes.
 - Resumable capture sessions, content deduplication, and latest-revision reads.
@@ -175,8 +176,8 @@ two-observation manual run. The scheduled collector never waits.
 The installer enables a native 23:00 local scheduler. Claude Code, Cursor,
 Gemini CLI, GitHub Copilot CLI, and Antigravity can additionally enqueue a
 small lifecycle hint; the hook does not parse or write transcript content.
-Codex and DeepSeek Harness are scanner-only. Generic imports are disabled
-unless `CRYO_CAPTURE_IMPORT_ROOTS` is explicitly set.
+Codex, DeepSeek Harness, and OpenCode are scanner-only. Generic imports are
+disabled unless `CRYO_CAPTURE_IMPORT_ROOTS` is explicitly set.
 
 ```bash
 cryo capture run                         # scan all supported clients
@@ -209,10 +210,22 @@ streams, and delegated subagent trees are excluded. Older v0–v3 generations
 are reported as unsupported without modifying the source files. No additional
 DeepSeek Harness configuration is required after upgrading.
 
+OpenCode sessions are discovered read-only from
+`$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`) databases
+(`opencode.db` and the legacy `opencode-tui-v2.db`). Capture reads the
+current `session_v2`/`session` tables and archives human user turns, model
+text, and tool calls/results. Opaque reasoning, system and synthetic notices,
+compaction summaries, non-message events, delegated subagent child sessions,
+and binary attachment payloads are excluded or reported as safe counters. No
+OpenCode hook installation or configuration change is required after
+upgrading; the first observation of each session settles on a later unchanged
+run.
+
 The supported platform values are `codex`, `claude-code`, `copilot-cli`,
 `cursor`, `gemini-cli`, `antigravity`, `deepseek-harness` (aliases `dsh` and
-`deepseek`), and `generic`. Diagnostics include aggregate counters, platform
-counts, paths, and safe outcome reasons, never transcript message text.
+`deepseek`), `opencode`, and `generic`. Diagnostics include aggregate counters,
+platform counts, paths, and safe outcome reasons, never transcript message
+text.
 `cryo show --diagnostics` displays provenance and extraction metrics;
 `cryo audit provenance` identifies legacy sessions whose original source cannot
 be reconstructed.

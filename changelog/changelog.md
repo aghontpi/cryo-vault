@@ -3,6 +3,60 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
+## [0.6.0] - 2026-12-30
+
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
+
+### Added
+
+- **OpenCode capture:** Scanner-only automatic archival of local OpenCode SQLite sessions from `opencode.db` and legacy `opencode-tui-v2.db`. Capture supports current `session_v2` and legacy `session` layouts, reads databases read-only, archives top-level user and model text plus tool calls and results with provenance, stable per-session snapshots, and resumed revisions, and excludes hidden reasoning, system/synthetic/compaction records, delegated child sessions, and binary attachment payloads.
+
+### Updates
+
+- **Capture documentation:** Document OpenCode as a supported `opencode` platform with read-only discovery, visible-content scope, and scanner-only behavior.
+
+### Download
+
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.6.0/README.md#install-a-release) to install or upgrade the CLI and MCP server. The installer defaults to v0.6.0. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
+
+#### CLI
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-v0.6.0-macos-x64` | `cryo-vault-v0.6.0-macos-arm64` |
+| Linux | `cryo-vault-v0.6.0-linux-x64` | `cryo-vault-v0.6.0-linux-arm64` |
+| Windows | `cryo-vault-v0.6.0-windows-x64.exe` | `cryo-vault-v0.6.0-windows-arm64.exe` |
+
+#### MCP server
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-mcp-v0.6.0-macos-x64` | `cryo-vault-mcp-v0.6.0-macos-arm64` |
+| Linux | `cryo-vault-mcp-v0.6.0-linux-x64` | `cryo-vault-mcp-v0.6.0-linux-arm64` |
+| Windows | `cryo-vault-mcp-v0.6.0-windows-x64.exe` | `cryo-vault-mcp-v0.6.0-windows-arm64.exe` |
+
+#### Viewer
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.6.0-macos-x64` | `cryo-vault-ui-v0.6.0-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.6.0-linux-x64` | `cryo-vault-ui-v0.6.0-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.6.0-windows-x64.exe` | `cryo-vault-ui-v0.6.0-windows-arm64.exe` |
+
+### Verification
+
+The OpenCode capture tests cover SQLite discovery, visible-content normalization, reasoning and attachment exclusion, legacy content fallbacks, scanner-only aliases, idempotency, and resumed revisions. `cargo fmt --check`, `cargo test`, `./scripts/capture-smoke-test.sh`, and `./scripts/docs-validation.sh` passed locally. Release CI builds all supported platform targets and smoke-tests packaged viewers.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.6.0.txt`.
+
+**Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.5.3...v0.6.0
+
 ## [0.5.3] - 2026-12-28
 
 ***Stable release for macOS, Linux, and Windows on x64 and ARM64.***

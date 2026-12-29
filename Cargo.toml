@@ -1,6 +1,6 @@
 [package]
 name = "cryo-vault"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
@@ -12,6 +12,7 @@ dirs = "6.0.0"
 fastbloom = { version = "0.14.1", features = ["serde"] }
 fs2 = "0.4.3"
 indicatif = "0.18.3"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 thiserror = "2.0.18"

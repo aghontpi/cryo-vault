@@ -8,10 +8,10 @@ version: 0.3.0
 
 Cryo Vault can collect local coding-agent transcripts at the default 23:00
 schedule. The collector supports Codex, Claude Code, GitHub Copilot CLI,
-Cursor, Gemini CLI, Google Antigravity, and DeepSeek Harness. Codex and
-DeepSeek Harness are scanner-only. Claude Code, Cursor, Gemini CLI, Copilot
-CLI, and Antigravity may use marked lifecycle hooks; those hooks only enqueue a
-lightweight hint and never parse or write transcript content.
+Cursor, Gemini CLI, Google Antigravity, DeepSeek Harness, and OpenCode. Codex,
+DeepSeek Harness, and OpenCode are scanner-only. Claude Code, Cursor, Gemini
+CLI, Copilot CLI, and Antigravity may use marked lifecycle hooks; those hooks
+only enqueue a lightweight hint and never parse or write transcript content.
 
 DeepSeek Harness capture scans `$DSH_HOME/sessions` (default
 `~/.dsh/sessions`), selects the highest canonical v4 generation, and reads
@@ -21,6 +21,13 @@ replay state, system/developer prompts, injected user-role context,
 replacement-origin surface events, and delegated subagent trees. Older v0–v3
 logs are reported as unsupported. No DeepSeek Harness hook installation or
 profile edit is required.
+
+OpenCode capture scans `$XDG_DATA_HOME/opencode` (default
+`~/.local/share/opencode`) databases read-only, including `opencode.db` and
+legacy `opencode-tui-v2.db`. It archives top-level sessions, human user text,
+model text, and tool calls/results while excluding opaque reasoning, system or
+synthetic notices, compaction summaries, delegated child sessions, and binary
+attachment payloads. No OpenCode hook or profile edit is required.
 
 ## Choose one archival path
 
