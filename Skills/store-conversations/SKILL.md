@@ -27,12 +27,15 @@ cryo capture install --time 23:00
 cryo capture uninstall
 ```
 
-Codex and DeepSeek Harness are scanner-only. Claude Code, Cursor, Gemini CLI,
-GitHub Copilot CLI, and Antigravity can enqueue non-blocking lifecycle hints.
-DeepSeek Harness capture scans `$DSH_HOME/sessions` (default
+Codex, DeepSeek Harness, and OpenCode are scanner-only. Claude Code, Cursor,
+Gemini CLI, GitHub Copilot CLI, and Antigravity can enqueue non-blocking
+lifecycle hints. DeepSeek Harness capture scans `$DSH_HOME/sessions` (default
 `~/.dsh/sessions`) for the highest canonical v4 generation and reports older
-generations as unsupported without changing them. Generic transcript roots are
-opt-in through `CRYO_CAPTURE_IMPORT_ROOTS`. If native capture can discover a
+generations as unsupported without changing them. OpenCode capture scans
+`$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`) SQLite databases
+read-only for top-level visible sessions, excluding hidden reasoning,
+synthetic/system records, subagents, and binary attachments. Generic
+transcript roots are opt-in through `CRYO_CAPTURE_IMPORT_ROOTS`. If native capture can discover a
 transcript, do not archive the same conversation manually as well. Use `cryo
 add` or MCP `add_log` when a transcript is not discoverable or an immediate
 import is explicitly wanted.

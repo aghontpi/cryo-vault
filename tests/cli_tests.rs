@@ -1,6 +1,7 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
-use serde_json::Value;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -926,4 +927,353 @@ fn test_cli_capture_deepseek_harness_and_private_diagnostics() {
     let again_report: Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(again_report["imported_sessions"], 0);
     assert_eq!(again_report["candidates"][0]["outcome"], "unchanged");
+}
+
+fn create_opencode_db(data_home: &Path) -> std::path::PathBuf {
+    let data_dir = data_home.join("opencode");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("opencode.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY,
+            parent_id TEXT,
+            title TEXT,
+            directory TEXT,
+            model TEXT,
+            version TEXT,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            call_id TEXT,
+            data TEXT NOT NULL,
+            time_updated INTEGER NOT NULL,
+            PRIMARY KEY (message_id, ordinal)
+        );
+        "#,
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_v2 (id, parent_id, title, directory, model, version, time_created, time_updated) \
+         VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            "ses_d3c714befffd7Vjbm6qUUhS9NA",
+            "Continue prior ChatGPT conversation",
+            "/Users/example/vimthread",
+            json!({"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max"})
+                .to_string(),
+            "2.6.7",
+            1798577239076i64,
+            1798579021152i64
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_v2 (id, parent_id, title, directory, model, version, time_created, time_updated) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            "ses_child_subagent",
+            "ses_d3c714befffd7Vjbm6qUUhS9NA",
+            "Explore subagent",
+            "/Users/example/vimthread",
+            json!({"id": "deepseek-v4.1-flash", "providerID": "opencode-go"}).to_string(),
+            "2.6.7",
+            1798577239077i64,
+            1798579021153i64
+        ],
+    )
+    .unwrap();
+    let insert_message = |id: &str, session_id: &str, kind: &str, seq: i64, data: Value| {
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, data, time_updated) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                session_id,
+                kind,
+                seq,
+                data.to_string(),
+                1798579000000i64 + seq
+            ],
+        )
+        .unwrap();
+    };
+    insert_message(
+        "msg_user",
+        "ses_d3c714befffd7Vjbm6qUUhS9NA",
+        "user",
+        0,
+        json!({"text": "visible OpenCode question", "files": [{"data": "BASE64 USER SECRET"}]}),
+    );
+    insert_message(
+        "msg_assistant",
+        "ses_d3c714befffd7Vjbm6qUUhS9NA",
+        "assistant",
+        1,
+        json!({"content": []}),
+    );
+    insert_message(
+        "msg_system",
+        "ses_d3c714befffd7Vjbm6qUUhS9NA",
+        "system",
+        2,
+        json!({"text": "SYSTEM SECRET CANARY"}),
+    );
+    insert_message(
+        "msg_child_user",
+        "ses_child_subagent",
+        "user",
+        0,
+        json!({"text": "SUBAGENT SECRET PROMPT"}),
+    );
+    insert_message(
+        "msg_child_assistant",
+        "ses_child_subagent",
+        "assistant",
+        1,
+        json!({"content": [{"type": "text", "text": "subagent answer"}]}),
+    );
+    let insert_part = |message_id: &str,
+                       session_id: &str,
+                       ordinal: i64,
+                       kind: &str,
+                       call_id: Option<&str>,
+                       data: Value| {
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, data, time_updated) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                message_id,
+                session_id,
+                ordinal,
+                kind,
+                call_id,
+                data.to_string(),
+                1798579010000i64 + ordinal
+            ],
+        )
+        .unwrap();
+    };
+    insert_part(
+        "msg_assistant",
+        "ses_d3c714befffd7Vjbm6qUUhS9NA",
+        0,
+        "reasoning",
+        None,
+        json!({"type": "reasoning", "text": "REASONING SECRET CANARY"}),
+    );
+    insert_part(
+        "msg_assistant",
+        "ses_d3c714befffd7Vjbm6qUUhS9NA",
+        1,
+        "text",
+        None,
+        json!({"type": "text", "text": "Visible OpenCode answer"}),
+    );
+    insert_part(
+        "msg_assistant",
+        "ses_d3c714befffd7Vjbm6qUUhS9NA",
+        2,
+        "tool",
+        Some("call_1"),
+        json!({
+            "type": "tool",
+            "id": "call_1",
+            "name": "shell",
+            "state": {
+                "status": "completed",
+                "input": {"command": "pwd"},
+                "content": [
+                    {"type": "text", "text": "visible tool output"},
+                    {"type": "file", "mime": "image/png", "name": "/tmp/shot.png", "uri": "data:image/png;base64,BASE64 FILE SECRET"}
+                ]
+            }
+        }),
+    );
+    db_path
+}
+
+#[test]
+fn test_cli_capture_opencode_visible_only_idempotent_and_resumable() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join(".cryo");
+    let data_home = temp_dir.path().join(".local/share");
+    let opencode_db = create_opencode_db(&data_home);
+
+    let first = cryo_command(&db_path)
+        .env("HOME", temp_dir.path())
+        .env("XDG_DATA_HOME", &data_home)
+        .args([
+            "capture",
+            "run",
+            "--platform",
+            "opencode",
+            "--settle",
+            "0s",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{:?}", first);
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    let report: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(report["imported_sessions"], 1);
+    assert_eq!(report["failed_files"], 0);
+    assert_eq!(report["discovered_by_platform"]["opencode"], 1);
+    assert_eq!(report["candidates"][0]["platform"], "opencode");
+    assert_eq!(report["candidates"][0]["outcome"], "imported");
+    for canary in [
+        "REASONING SECRET CANARY",
+        "SYSTEM SECRET CANARY",
+        "BASE64 USER SECRET",
+        "BASE64 FILE SECRET",
+        "SUBAGENT SECRET PROMPT",
+    ] {
+        assert!(!stdout.contains(canary), "stdout leaked {canary}");
+        assert!(!stderr.contains(canary), "stderr leaked {canary}");
+    }
+
+    cryo_command(&db_path)
+        .args(["show", "--diagnostics"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("source_platform: \"opencode\""))
+        .stdout(predicate::str::contains(
+            "parser_version: \"capture-v1-opencode-v2\"",
+        ))
+        .stdout(predicate::str::contains("capture_revision: 1"))
+        .stdout(predicate::str::contains("opaque reasoning"))
+        .stdout(predicate::str::contains("REASONING SECRET CANARY").not());
+
+    cryo_command(&db_path)
+        .args(["search", "Visible OpenCode answer"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("capture-opencode-"));
+    for hidden in [
+        "REASONING SECRET CANARY",
+        "SYSTEM SECRET CANARY",
+        "BASE64 USER SECRET",
+        "BASE64 FILE SECRET",
+        "SUBAGENT SECRET PROMPT",
+    ] {
+        cryo_command(&db_path)
+            .args(["search", hidden])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No matches found."));
+    }
+    cryo_command(&db_path)
+        .args(["last", "1", "--source", "opencode"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Continue prior ChatGPT conversation",
+        ))
+        .stdout(predicate::str::contains("Source: opencode"))
+        .stdout(predicate::str::contains("Model: deepseek-v4.1-flash"));
+
+    let unchanged = cryo_command(&db_path)
+        .env("HOME", temp_dir.path())
+        .env("XDG_DATA_HOME", &data_home)
+        .args(["capture", "run", "--platform", "opencode", "--json"])
+        .output()
+        .unwrap();
+    assert!(unchanged.status.success());
+    let unchanged_report: Value = serde_json::from_slice(&unchanged.stdout).unwrap();
+    assert_eq!(unchanged_report["imported_sessions"], 0);
+    assert_eq!(unchanged_report["candidates"][0]["outcome"], "unchanged");
+
+    let conn = Connection::open(&opencode_db).unwrap();
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, type, seq, data, time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            "msg_user_2",
+            "ses_d3c714befffd7Vjbm6qUUhS9NA",
+            "user",
+            3,
+            json!({"text": "follow up OpenCode question"}).to_string(),
+            1798579022000i64
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, type, seq, data, time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            "msg_assistant_2",
+            "ses_d3c714befffd7Vjbm6qUUhS9NA",
+            "assistant",
+            4,
+            json!({"content": []}).to_string(),
+            1798579022001i64
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, data, time_updated) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+        params![
+            "msg_assistant_2",
+            "ses_d3c714befffd7Vjbm6qUUhS9NA",
+            0,
+            "text",
+            json!({"type": "text", "text": "second OpenCode answer"}).to_string(),
+            1798579022002i64
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE session_v2 SET time_updated = ?1 WHERE id = ?2",
+        params![1798579022152i64, "ses_d3c714befffd7Vjbm6qUUhS9NA"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let resumed = cryo_command(&db_path)
+        .env("HOME", temp_dir.path())
+        .env("XDG_DATA_HOME", &data_home)
+        .args([
+            "capture",
+            "run",
+            "--platform",
+            "opencode",
+            "--settle",
+            "0s",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(resumed.status.success(), "{:?}", resumed);
+    let resumed_report: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(resumed_report["imported_sessions"], 1);
+    assert_eq!(resumed_report["candidates"][0]["outcome"], "imported");
+    cryo_command(&db_path)
+        .args(["show", "--diagnostics"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("capture_revision: 2"));
+    cryo_command(&db_path)
+        .args(["search", "second OpenCode answer"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("capture-opencode-"));
+    cryo_command(&db_path)
+        .args(["last", "1", "--source", "opencode"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Messages: 4"));
 }

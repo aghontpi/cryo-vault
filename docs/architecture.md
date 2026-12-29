@@ -21,10 +21,10 @@ The automatic path is deliberately split into two responsibilities:
    parses, deduplicates, and writes the transcript while holding the database
    lock.
 
-Hooks never parse transcript bodies and never write the archive. Codex has no
-native hook integration and is scanner-only. Generic import roots are opt-in
-through `CRYO_CAPTURE_IMPORT_ROOTS`. DeepSeek Harness is also discovered
-without a lifecycle hook.
+Hooks never parse transcript bodies and never write the archive. Codex,
+DeepSeek Harness, and OpenCode have no native hook integration and are
+scanner-only. Generic import roots are opt-in through
+`CRYO_CAPTURE_IMPORT_ROOTS`.
 
 ![Capture lifecycle](diagrams/capture-lifecycle.png)
 
@@ -62,6 +62,7 @@ client-owned schema.
 | Gemini CLI | `~/.gemini/tmp` | `SessionEnd` hook |
 | Google Antigravity | `~/.gemini/antigravity-cli` plus read-only legacy roots | Named `Stop` hook |
 | DeepSeek Harness | `$DSH_HOME/sessions` (default `~/.dsh/sessions`) | Scanner-only |
+| OpenCode | `$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`): `opencode.db`, `opencode-tui-v2.db` | Scanner-only |
 | Generic | Paths in `CRYO_CAPTURE_IMPORT_ROOTS` | None; always opt-in |
 
 The parsers retain visible user, model, system, and relevant tool context.
@@ -79,6 +80,19 @@ model-request headers and schemas, system/developer prompts, injected user-role
 context, replacement-origin surface events, partial streams, and delegated
 subagent sessions are excluded or reported with safe counters. Older
 generations are reported as unsupported and are never rewritten or guessed.
+
+OpenCode capture opens its local SQLite databases read-only with a bounded
+busy timeout and never changes the source database. It reads top-level
+sessions from `session_v2` (or the legacy `session` table),
+`session_message`, and optional `session_part` rows, falling back to embedded
+assistant `content` arrays for older sessions. Each session is turned into a
+deterministic visible-content snapshot keyed by `<db-path>#<session-id>`:
+user text, model text, tool calls/results, title, model/provider, cwd, and
+version are retained, while opaque reasoning, system/synthetic notices,
+compaction summaries, non-message events, delegated child sessions
+(`parent_id`), and binary attachment payloads are omitted or counted. Stability
+uses the visible snapshot plus the session/message/part activity timestamp, so
+unrelated sessions in the same database do not make this session unstable.
 
 ## Capture pipeline
 

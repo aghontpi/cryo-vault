@@ -41,6 +41,8 @@ pub enum Platform {
     GeminiCli,
     Antigravity,
     DeepSeekHarness,
+    #[serde(rename = "opencode")]
+    OpenCode,
     Generic,
 }
 
@@ -55,6 +57,7 @@ impl Platform {
             Self::GeminiCli => "gemini-cli",
             Self::Antigravity => "antigravity",
             Self::DeepSeekHarness => "deepseek-harness",
+            Self::OpenCode => "opencode",
             Self::Generic => "generic",
         }
     }
@@ -69,6 +72,7 @@ impl Platform {
                 Self::GeminiCli,
                 Self::Antigravity,
                 Self::DeepSeekHarness,
+                Self::OpenCode,
                 Self::Generic,
             ]
         } else {
@@ -96,6 +100,7 @@ impl FromStr for Platform {
             "gemini" | "gemini-cli" => Ok(Self::GeminiCli),
             "antigravity" => Ok(Self::Antigravity),
             "deepseek-harness" | "dsh" | "deepseek" => Ok(Self::DeepSeekHarness),
+            "opencode" | "open-code" => Ok(Self::OpenCode),
             "generic" | "json" => Ok(Self::Generic),
             other => Err(anyhow!("unsupported capture platform: {other}")),
         }
@@ -205,9 +210,19 @@ pub struct HookHint {
 }
 
 #[derive(Debug, Clone)]
+enum CandidateKind {
+    File,
+    OpenCode {
+        db_path: PathBuf,
+        session_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct Candidate {
     platform: Platform,
     path: PathBuf,
+    kind: CandidateKind,
 }
 
 pub fn parse_schedule_time(value: &str) -> Result<(u8, u8)> {
@@ -327,6 +342,7 @@ fn run_once(
                 candidates.push(Candidate {
                     platform: hint.platform,
                     path,
+                    kind: CandidateKind::File,
                 });
             }
         }
@@ -358,69 +374,100 @@ fn run_once(
     let mut resolved_session_ids = HashSet::new();
 
     for candidate in candidates {
-        let metadata = match fs::metadata(&candidate.path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                report.failed_files += 1;
-                add_candidate_report(
-                    &mut report,
-                    &candidate,
-                    "failed",
-                    Some(format!("could not inspect transcript: {error}")),
-                    pass,
-                    observer,
-                );
-                continue;
-            }
-        };
-        let size = metadata.len();
-        if candidate.platform == Platform::DeepSeekHarness
-            && size > crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64
-        {
-            report.skipped_empty += 1;
-            report.skipped_unsupported += 1;
-            add_candidate_report(
-                &mut report,
-                &candidate,
-                "empty",
-                Some("DeepSeek Harness transcript exceeds encoded byte limit".to_string()),
-                pass,
-                observer,
-            );
-            continue;
-        }
-        let modified_at = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(now);
-        let bytes = match fs::read(&candidate.path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::warn!(path = %candidate.path.display(), %error, "capture could not read transcript");
-                report.failed_files += 1;
-                add_candidate_report(
-                    &mut report,
-                    &candidate,
-                    "failed",
-                    Some("could not read transcript".to_string()),
-                    pass,
-                    observer,
-                );
-                continue;
-            }
-        };
-        let changed_while_reading = fs::metadata(&candidate.path).is_ok_and(|after| {
-            after.len() != size
-                || after
+        let (bytes, size, modified_at, changed_while_reading) = match &candidate.kind {
+            CandidateKind::OpenCode {
+                db_path,
+                session_id,
+            } => match crate::opencode::load_snapshot(db_path, session_id) {
+                Ok(snapshot) => {
+                    let size = snapshot.bytes.len() as u64;
+                    (snapshot.bytes, size, snapshot.modified_at_ms, false)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %candidate.path.display(),
+                        %error,
+                        "capture could not read OpenCode transcript"
+                    );
+                    report.failed_files += 1;
+                    add_candidate_report(
+                        &mut report,
+                        &candidate,
+                        "failed",
+                        Some("could not read transcript".to_string()),
+                        pass,
+                        observer,
+                    );
+                    continue;
+                }
+            },
+            CandidateKind::File => {
+                let metadata = match fs::metadata(&candidate.path) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        report.failed_files += 1;
+                        add_candidate_report(
+                            &mut report,
+                            &candidate,
+                            "failed",
+                            Some(format!("could not inspect transcript: {error}")),
+                            pass,
+                            observer,
+                        );
+                        continue;
+                    }
+                };
+                let size = metadata.len();
+                if candidate.platform == Platform::DeepSeekHarness
+                    && size > crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64
+                {
+                    report.skipped_empty += 1;
+                    report.skipped_unsupported += 1;
+                    add_candidate_report(
+                        &mut report,
+                        &candidate,
+                        "empty",
+                        Some("DeepSeek Harness transcript exceeds encoded byte limit".to_string()),
+                        pass,
+                        observer,
+                    );
+                    continue;
+                }
+                let modified_at = metadata
                     .modified()
                     .ok()
-                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(modified_at)
-                    != modified_at
-        });
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(now);
+                let bytes = match fs::read(&candidate.path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::warn!(path = %candidate.path.display(), %error, "capture could not read transcript");
+                        report.failed_files += 1;
+                        add_candidate_report(
+                            &mut report,
+                            &candidate,
+                            "failed",
+                            Some("could not read transcript".to_string()),
+                            pass,
+                            observer,
+                        );
+                        continue;
+                    }
+                };
+                let changed_while_reading = fs::metadata(&candidate.path).is_ok_and(|after| {
+                    after.len() != size
+                        || after
+                            .modified()
+                            .ok()
+                            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                            .map(|duration| duration.as_secs())
+                            .unwrap_or(modified_at)
+                            != modified_at
+                });
+                (bytes, size, modified_at, changed_while_reading)
+            }
+        };
         let fingerprint = fingerprint_bytes(&bytes);
         let key = candidate.path.to_string_lossy().to_string();
         let previous = state.files.get(&key);
@@ -1021,6 +1068,9 @@ fn parse_transcript_detailed(
     if platform == Platform::DeepSeekHarness {
         return parse_deepseek_harness_transcript(path, bytes, &file_fingerprint);
     }
+    if platform == Platform::OpenCode {
+        return parse_opencode_transcript(path, bytes, &file_fingerprint);
+    }
     let value = serde_json::from_slice::<Value>(bytes).ok();
     let mut empty_reason = None;
     let mut sessions = if platform == Platform::Antigravity {
@@ -1185,6 +1235,103 @@ fn parse_deepseek_harness_transcript(
             })
         }
         DeepSeekOutcome::Unsupported(detail) => Ok(ParsedTranscript {
+            sessions: Vec::new(),
+            empty_reason: Some(EmptyTranscriptReason::UnsupportedSourceRecord),
+            empty_detail: Some(detail),
+        }),
+    }
+}
+
+fn parse_opencode_transcript(
+    path: &Path,
+    bytes: &[u8],
+    file_fingerprint: &str,
+) -> Result<ParsedTranscript> {
+    use crate::opencode::{OpenCodeEmpty, OpenCodeOutcome};
+
+    let outcome = crate::opencode::parse_snapshot(bytes)
+        .map_err(|error| anyhow!("malformed OpenCode transcript: {error}"))?;
+    match outcome {
+        OpenCodeOutcome::Session(parsed) => {
+            let parsed = *parsed;
+            let mut session = make_session(
+                Platform::OpenCode,
+                path,
+                &parsed.source_id,
+                parsed.model.clone(),
+                parsed.created_at,
+                parsed.messages,
+            );
+            if parsed.title.is_some() {
+                session.title = parsed.title;
+            }
+            let mut session = with_capture_metadata(
+                session,
+                Platform::OpenCode,
+                path,
+                Some(&parsed.source_id),
+                file_fingerprint,
+            );
+            let mut metadata = serde_json::from_str::<Value>(&session.metadata_json)
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            metadata.insert(
+                "parser_version".into(),
+                Value::String(crate::opencode::PARSER_VERSION.into()),
+            );
+            metadata.insert(
+                "records_read".into(),
+                Value::Number((parsed.records_read as u64).into()),
+            );
+            metadata.insert(
+                "visible_messages_extracted".into(),
+                Value::Number((session.messages.len() as u64).into()),
+            );
+            metadata.insert(
+                "malformed_records".into(),
+                Value::Number((parsed.malformed_records as u64).into()),
+            );
+            metadata.insert(
+                "records_skipped_by_reason".into(),
+                serde_json::to_value(&parsed.skipped_by_reason)?,
+            );
+            metadata.insert(
+                "source_db_path".into(),
+                Value::String(parsed.db_path.clone()),
+            );
+            if let Some(provider) = parsed.provider {
+                metadata.insert("source_provider".into(), Value::String(provider));
+            }
+            if let Some(variant) = parsed.variant {
+                metadata.insert("model_variant".into(), Value::String(variant));
+            }
+            if let Some(cwd) = parsed.cwd {
+                metadata.insert("source_cwd".into(), Value::String(cwd));
+            }
+            if let Some(version) = parsed.version {
+                metadata.insert("source_version".into(), Value::String(version));
+            }
+            session.metadata_json = Value::Object(metadata).to_string();
+            Ok(ParsedTranscript {
+                sessions: vec![session],
+                empty_reason: None,
+                empty_detail: None,
+            })
+        }
+        OpenCodeOutcome::Empty(OpenCodeEmpty::Empty) => Ok(ParsedTranscript {
+            sessions: Vec::new(),
+            empty_reason: Some(EmptyTranscriptReason::Empty),
+            empty_detail: None,
+        }),
+        OpenCodeOutcome::Empty(OpenCodeEmpty::NoVisibleConversationRecords) => {
+            Ok(ParsedTranscript {
+                sessions: Vec::new(),
+                empty_reason: Some(EmptyTranscriptReason::NoVisibleConversationRecords),
+                empty_detail: None,
+            })
+        }
+        OpenCodeOutcome::Unsupported(detail) => Ok(ParsedTranscript {
             sessions: Vec::new(),
             empty_reason: Some(EmptyTranscriptReason::UnsupportedSourceRecord),
             empty_detail: Some(detail),
@@ -2640,10 +2787,13 @@ pub fn fingerprint_for_session(session: &ChatSessionV1) -> String {
         bytes.extend_from_slice(&serde_json::to_vec(&semantic_message).unwrap_or_default());
         bytes.push(b'\n');
     }
-    // DeepSeek Harness can emit a generated title after the visible messages
-    // have stabilized. Treat a settled title change as a new logical revision
-    // without altering the historical fingerprint of other platforms.
-    if session.source.as_deref() == Some(Platform::DeepSeekHarness.slug()) {
+    // DeepSeek Harness and OpenCode can emit or update a title after the
+    // visible messages have stabilized. Treat a title change as a new logical
+    // revision without altering the historical fingerprint of other platforms.
+    if matches!(
+        session.source.as_deref(),
+        Some(slug) if slug == Platform::DeepSeekHarness.slug() || slug == Platform::OpenCode.slug()
+    ) {
         bytes.extend_from_slice(&serde_json::to_vec(&session.title).unwrap_or_default());
     }
     format!("{:016x}", fnv1a(&bytes))
@@ -2707,6 +2857,7 @@ fn default_roots(platform: Platform) -> Vec<(Platform, PathBuf)> {
             Platform::GeminiCli => home.join(".gemini/tmp"),
             Platform::Antigravity => home.join(".gemini/antigravity-cli"),
             Platform::DeepSeekHarness => deepseek_harness_sessions_root(&home),
+            Platform::OpenCode => opencode_data_root(&home),
             Platform::Generic => continue,
             Platform::All => unreachable!(),
         };
@@ -2731,11 +2882,26 @@ fn deepseek_harness_sessions_root(home: &Path) -> PathBuf {
     home.join(".dsh/sessions")
 }
 
+fn opencode_data_root(home: &Path) -> PathBuf {
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty()) {
+        return PathBuf::from(data_home).join("opencode");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()) {
+        return PathBuf::from(local_app_data).join("opencode");
+    }
+    home.join(".local/share/opencode")
+}
+
 fn discover_candidates(roots: &[(Platform, PathBuf)]) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     for (platform, root) in roots {
-        collect_files(root, root, &mut candidates, *platform, &mut seen);
+        if *platform == Platform::OpenCode {
+            discover_opencode_candidates(root, *platform, &mut candidates, &mut seen);
+        } else {
+            collect_files(root, root, &mut candidates, *platform, &mut seen);
+        }
     }
     retain_highest_deepseek_harness_generations(&mut candidates);
     candidates.sort_by(|left, right| {
@@ -2814,7 +2980,57 @@ fn collect_files(
             && allowed_transcript_path(platform, discovery_root, &path)
             && seen.insert(path.clone())
         {
-            out.push(Candidate { platform, path });
+            out.push(Candidate {
+                platform,
+                path,
+                kind: CandidateKind::File,
+            });
+        }
+    }
+}
+
+fn discover_opencode_candidates(
+    root: &Path,
+    platform: Platform,
+    out: &mut Vec<Candidate>,
+    seen: &mut HashSet<PathBuf>,
+) {
+    let mut db_paths = Vec::new();
+    if root.is_file() {
+        db_paths.push(root.to_path_buf());
+    } else if root.is_dir() {
+        for name in ["opencode.db", "opencode-tui-v2.db"] {
+            let path = root.join(name);
+            if path.is_file() {
+                db_paths.push(path);
+            }
+        }
+    }
+    for db_path in db_paths {
+        match crate::opencode::discover_sessions(&db_path) {
+            Ok(session_ids) => {
+                for session_id in session_ids {
+                    let virtual_path =
+                        PathBuf::from(format!("{}#{}", db_path.to_string_lossy(), session_id));
+                    if seen.insert(virtual_path.clone()) {
+                        out.push(Candidate {
+                            platform,
+                            path: virtual_path,
+                            kind: CandidateKind::OpenCode {
+                                db_path: db_path.clone(),
+                                session_id,
+                            },
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    %error,
+                    "capture could not discover OpenCode sessions"
+                );
+            }
         }
     }
 }
@@ -2871,6 +3087,7 @@ fn allowed_transcript_path(platform: Platform, root: &Path, path: &Path) -> bool
                 && components.iter().all(|component| !component.is_empty())
                 && crate::deepseek_harness::filename_generation(path).is_some()
         }
+        Platform::OpenCode => false,
         Platform::Generic => matches!(extension, Some("json" | "jsonl" | "ndjson")),
         Platform::All => false,
     }
@@ -4872,6 +5089,21 @@ mod tests {
             hook_targets(Platform::All, Path::new("/tmp/cryo-home"))
                 .iter()
                 .all(|target| target.profile.platform != Platform::DeepSeekHarness)
+        );
+    }
+
+    #[test]
+    fn opencode_platform_aliases_are_scanner_only() {
+        for alias in ["opencode", "open-code", "OpenCode"] {
+            assert_eq!(alias.parse::<Platform>().unwrap(), Platform::OpenCode);
+        }
+        assert_eq!(Platform::OpenCode.slug(), "opencode");
+        assert!(Platform::All.sources().contains(&Platform::OpenCode));
+        assert!(hook_targets(Platform::OpenCode, Path::new("/tmp/cryo-home")).is_empty());
+        assert!(
+            hook_targets(Platform::All, Path::new("/tmp/cryo-home"))
+                .iter()
+                .all(|target| target.profile.platform != Platform::OpenCode)
         );
     }
 
