@@ -314,8 +314,6 @@ pub fn run_with_roots_observer(
     Ok(merge_settled_reports(first, second))
 }
 
-// Known debt: the capture loop is over the limit and still needs splitting up.
-#[expect(clippy::cognitive_complexity)]
 fn run_once(
     db_path: &Path,
     options: &CaptureOptions,
@@ -462,60 +460,10 @@ fn run_once(
             continue;
         }
 
-        let parsed = match parse_transcript_detailed(
-            candidate.platform,
-            &candidate.path,
-            &transcript.bytes,
-        ) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                tracing::warn!(path = %candidate.path.display(), %error, "capture skipped malformed transcript");
-                report.failed_files += 1;
-                add_candidate_report(
-                    &mut report,
-                    &candidate,
-                    "failed",
-                    Some("malformed transcript".to_string()),
-                    pass,
-                    observer,
-                );
-                continue;
-            }
-        };
-        let sessions = parsed.sessions;
-        if sessions.is_empty() {
-            report.skipped_empty += 1;
-            let reason = parsed.empty_reason.unwrap_or(EmptyTranscriptReason::Empty);
-            if reason == EmptyTranscriptReason::UnsupportedSourceRecord {
-                report.skipped_unsupported += 1;
-            }
-            add_candidate_report(
-                &mut report,
-                &candidate,
-                "empty",
-                Some(
-                    parsed
-                        .empty_detail
-                        .unwrap_or_else(|| reason.as_str().to_string()),
-                ),
-                pass,
-                observer,
-            );
+        let parsed = parse_candidate(&candidate, &transcript.bytes, &mut report, pass, observer);
+        let Some(sessions) = parsed else {
             continue;
-        }
-        if let Some(session) = sessions.first()
-            && let Ok(metadata) = serde_json::from_str::<Value>(&session.metadata_json)
-        {
-            report.extraction_metrics.insert(
-                candidate.path.to_string_lossy().into_owned(),
-                serde_json::json!({
-                    "records_read": metadata.get("records_read").cloned().unwrap_or(Value::Null),
-                    "visible_messages_extracted": metadata.get("visible_messages_extracted").cloned().unwrap_or(Value::Null),
-                    "records_skipped_by_reason": metadata.get("records_skipped_by_reason").cloned().unwrap_or(Value::Null),
-                    "malformed_records": metadata.get("malformed_records").cloned().unwrap_or(Value::Null)
-                }),
-            );
-        }
+        };
         if hinted_path {
             resolved_hint_paths.insert(candidate.path.clone());
         }
@@ -905,6 +853,63 @@ fn owned_elsewhere(existing: &ChatSessionV1, session_id: &str, file: &SourceFile
             && Path::new(&path).is_file()
             && still_owns(file.candidate.platform, Path::new(&path), session_id)
     })
+}
+
+/// Parse a transcript, reporting the candidate here if it yields nothing.
+fn parse_candidate(
+    candidate: &Candidate,
+    bytes: &[u8],
+    report: &mut CaptureReport,
+    pass: u8,
+    observer: &mut dyn FnMut(CaptureEvent),
+) -> Option<Vec<ChatSessionV1>> {
+    let parsed = match parse_transcript_detailed(candidate.platform, &candidate.path, bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(path = %candidate.path.display(), %error, "capture skipped malformed transcript");
+            report.failed_files += 1;
+            let reason = Some("malformed transcript".to_string());
+            add_candidate_report(report, candidate, "failed", reason, pass, observer);
+            return None;
+        }
+    };
+    if parsed.sessions.is_empty() {
+        report.skipped_empty += 1;
+        let reason = parsed.empty_reason.unwrap_or(EmptyTranscriptReason::Empty);
+        if reason == EmptyTranscriptReason::UnsupportedSourceRecord {
+            report.skipped_unsupported += 1;
+        }
+        let detail = parsed
+            .empty_detail
+            .unwrap_or_else(|| reason.as_str().to_string());
+        add_candidate_report(report, candidate, "empty", Some(detail), pass, observer);
+        return None;
+    }
+    record_extraction_metrics(report, candidate, &parsed.sessions);
+    Some(parsed.sessions)
+}
+
+fn record_extraction_metrics(
+    report: &mut CaptureReport,
+    candidate: &Candidate,
+    sessions: &[ChatSessionV1],
+) {
+    let Some(metadata) = sessions
+        .first()
+        .and_then(|session| serde_json::from_str::<Value>(&session.metadata_json).ok())
+    else {
+        return;
+    };
+    let field = |name: &str| metadata.get(name).cloned().unwrap_or(Value::Null);
+    report.extraction_metrics.insert(
+        candidate.path.to_string_lossy().into_owned(),
+        json!({
+            "records_read": field("records_read"),
+            "visible_messages_extracted": field("visible_messages_extracted"),
+            "records_skipped_by_reason": field("records_skipped_by_reason"),
+            "malformed_records": field("malformed_records")
+        }),
+    );
 }
 
 fn rollback_captured_candidate(
