@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -326,27 +327,12 @@ fn run_once(
     let (mut state, queued_records, legacy_journal_removable) = load_capture_inputs(db_path)?;
     let now = now_secs();
     let mut candidates = discover_candidates(roots);
-    let mut known_paths = candidates
-        .iter()
-        .map(|candidate| candidate.path.clone())
-        .collect::<HashSet<_>>();
     let hinted_paths = state
         .pending_hooks
         .iter()
         .filter_map(|hint| hint.path.as_ref().map(PathBuf::from))
         .collect::<HashSet<_>>();
-    for hint in &state.pending_hooks {
-        if let Some(path) = &hint.path {
-            let path = PathBuf::from(path);
-            if path.is_file() && known_paths.insert(path.clone()) {
-                candidates.push(Candidate {
-                    platform: hint.platform,
-                    path,
-                    kind: CandidateKind::File,
-                });
-            }
-        }
-    }
+    add_hinted_candidates(&mut candidates, &state.pending_hooks);
     let mut report = CaptureReport {
         discovered_files: candidates.len(),
         dry_run: options.dry_run,
@@ -364,139 +350,57 @@ fn run_once(
             .or_default() += 1;
     }
     let storage = Storage::new(db_path.to_path_buf());
-    let mut duplicate_owners = load_duplicate_owners(db_path)?;
-    let mut imports = Vec::new();
-    let mut pending_imports = HashMap::<String, (String, String, Option<String>)>::new();
-    let mut pending_duplicate_files = HashMap::<String, Vec<(String, Option<String>)>>::new();
-    let mut conflicted_ids = HashSet::<String>::new();
-    let mut duplicate_state_changed = false;
+    release_inherited_ids(&candidates, &storage, &mut state)?;
+    let mut batch = ImportBatch {
+        duplicate_owners: load_duplicate_owners(db_path)?,
+        ..Default::default()
+    };
     let mut resolved_hint_paths = HashSet::new();
     let mut resolved_session_ids = HashSet::new();
 
     for candidate in candidates {
-        let (bytes, size, modified_at, changed_while_reading) = match &candidate.kind {
-            CandidateKind::OpenCode {
-                db_path,
-                session_id,
-            } => match crate::opencode::load_snapshot(db_path, session_id) {
-                Ok(snapshot) => {
-                    let size = snapshot.bytes.len() as u64;
-                    (snapshot.bytes, size, snapshot.modified_at_ms, false)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        path = %candidate.path.display(),
-                        %error,
-                        "capture could not read OpenCode transcript"
-                    );
-                    report.failed_files += 1;
-                    add_candidate_report(
-                        &mut report,
-                        &candidate,
-                        "failed",
-                        Some("could not read transcript".to_string()),
-                        pass,
-                        observer,
-                    );
-                    continue;
-                }
-            },
-            CandidateKind::File => {
-                let metadata = match fs::metadata(&candidate.path) {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        report.failed_files += 1;
-                        add_candidate_report(
-                            &mut report,
-                            &candidate,
-                            "failed",
-                            Some(format!("could not inspect transcript: {error}")),
-                            pass,
-                            observer,
-                        );
-                        continue;
-                    }
-                };
-                let size = metadata.len();
-                if candidate.platform == Platform::DeepSeekHarness
-                    && size > crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64
-                {
-                    report.skipped_empty += 1;
-                    report.skipped_unsupported += 1;
-                    add_candidate_report(
-                        &mut report,
-                        &candidate,
-                        "empty",
-                        Some("DeepSeek Harness transcript exceeds encoded byte limit".to_string()),
-                        pass,
-                        observer,
-                    );
-                    continue;
-                }
-                let modified_at = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(now);
-                let bytes = match fs::read(&candidate.path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        tracing::warn!(path = %candidate.path.display(), %error, "capture could not read transcript");
-                        report.failed_files += 1;
-                        add_candidate_report(
-                            &mut report,
-                            &candidate,
-                            "failed",
-                            Some("could not read transcript".to_string()),
-                            pass,
-                            observer,
-                        );
-                        continue;
-                    }
-                };
-                let changed_while_reading = fs::metadata(&candidate.path).is_ok_and(|after| {
-                    after.len() != size
-                        || after
-                            .modified()
-                            .ok()
-                            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                            .map(|duration| duration.as_secs())
-                            .unwrap_or(modified_at)
-                            != modified_at
-                });
-                (bytes, size, modified_at, changed_while_reading)
+        let transcript = match read_transcript(&candidate, now) {
+            Ok(transcript) => transcript,
+            Err(Unread::Failed(reason)) => {
+                report.failed_files += 1;
+                add_candidate_report(
+                    &mut report,
+                    &candidate,
+                    "failed",
+                    Some(reason),
+                    pass,
+                    observer,
+                );
+                continue;
+            }
+            Err(Unread::TooLarge) => {
+                report.skipped_empty += 1;
+                report.skipped_unsupported += 1;
+                add_candidate_report(
+                    &mut report,
+                    &candidate,
+                    "empty",
+                    Some("DeepSeek Harness transcript exceeds encoded byte limit".to_string()),
+                    pass,
+                    observer,
+                );
+                continue;
             }
         };
-        let fingerprint = fingerprint_bytes(&bytes);
+        let fingerprint = fingerprint_bytes(&transcript.bytes);
         let key = candidate.path.to_string_lossy().to_string();
-        let previous = state.files.get(&key);
-        let unchanged_observation = !changed_while_reading
-            && previous.is_some_and(|old| {
-                old.size == size && old.modified_at == modified_at && old.fingerprint == fingerprint
-            });
-        let previously_captured = previous.and_then(|old| old.captured_fingerprint.clone());
-        let already_captured = previously_captured.as_deref() == Some(&fingerprint);
-        let stable_observations = if unchanged_observation {
-            previous
-                .map(|old| old.stable_observations.max(1).saturating_add(1).min(2))
-                .unwrap_or(2)
-        } else {
-            1
-        };
         let hinted_path = hinted_paths.contains(&candidate.path);
-        let stable = !changed_while_reading && (hinted_path || stable_observations >= 2);
-
-        state.files.insert(
-            key.clone(),
-            FileState {
-                size,
-                modified_at,
-                fingerprint: fingerprint.clone(),
-                captured_fingerprint: previously_captured.clone(),
-                last_seen_at: now,
-                stable_observations,
-            },
+        let Observation {
+            previously_captured,
+            already_captured,
+            stable,
+        } = observe(
+            &mut state,
+            &key,
+            &transcript,
+            &fingerprint,
+            hinted_path,
+            now,
         );
 
         if !stable {
@@ -505,7 +409,7 @@ fn run_once(
                 &mut report,
                 &candidate,
                 "awaiting second observation",
-                Some(if changed_while_reading {
+                Some(if transcript.changed_while_reading {
                     "transcript changed while being read; retry after it settles".to_string()
                 } else if options.dry_run {
                     "first observation would be recorded by a real run; dry run does not save it"
@@ -541,172 +445,47 @@ fn run_once(
             continue;
         }
 
-        let parsed = match parse_transcript_detailed(candidate.platform, &candidate.path, &bytes) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                tracing::warn!(path = %candidate.path.display(), %error, "capture skipped malformed transcript");
-                report.failed_files += 1;
-                add_candidate_report(
-                    &mut report,
-                    &candidate,
-                    "failed",
-                    Some("malformed transcript".to_string()),
-                    pass,
-                    observer,
-                );
-                continue;
-            }
-        };
-        let sessions = parsed.sessions;
-        if sessions.is_empty() {
-            report.skipped_empty += 1;
-            let reason = parsed.empty_reason.unwrap_or(EmptyTranscriptReason::Empty);
-            if reason == EmptyTranscriptReason::UnsupportedSourceRecord {
-                report.skipped_unsupported += 1;
-            }
-            add_candidate_report(
-                &mut report,
-                &candidate,
-                "empty",
-                Some(
-                    parsed
-                        .empty_detail
-                        .unwrap_or_else(|| reason.as_str().to_string()),
-                ),
-                pass,
-                observer,
-            );
+        let parsed = parse_candidate(&candidate, &transcript.bytes, &mut report, pass, observer);
+        let Some(sessions) = parsed else {
             continue;
-        }
-        if let Some(session) = sessions.first()
-            && let Ok(metadata) = serde_json::from_str::<Value>(&session.metadata_json)
-        {
-            report.extraction_metrics.insert(
-                candidate.path.to_string_lossy().into_owned(),
-                serde_json::json!({
-                    "records_read": metadata.get("records_read").cloned().unwrap_or(Value::Null),
-                    "visible_messages_extracted": metadata.get("visible_messages_extracted").cloned().unwrap_or(Value::Null),
-                    "records_skipped_by_reason": metadata.get("records_skipped_by_reason").cloned().unwrap_or(Value::Null),
-                    "malformed_records": metadata.get("malformed_records").cloned().unwrap_or(Value::Null)
-                }),
-            );
-        }
+        };
         if hinted_path {
             resolved_hint_paths.insert(candidate.path.clone());
         }
 
-        let mut imported_from_candidate = false;
-        let mut duplicate_of_pending = false;
-        let mut failed_reason = None;
-        for (session_index, mut session) in sessions.into_iter().enumerate() {
-            if conflicted_ids.contains(&session.id) {
-                failed_reason = Some("conflicting sessions share the same capture ID".to_string());
-                continue;
-            }
-            if let Some(source_id) = metadata_value(&session, "platform_session_id") {
+        let file = SourceFile {
+            candidate: &candidate,
+            key: &key,
+            previously_captured: &previously_captured,
+        };
+        let mut staged = Staged::default();
+        for (session_index, session) in sessions.into_iter().enumerate() {
+            if !batch.conflicted_ids.contains(&session.id)
+                && let Some(source_id) = metadata_value(&session, "platform_session_id")
+            {
                 resolved_session_ids.insert(source_id);
             }
-            let source_id = metadata_value(&session, "platform_session_id")
-                .filter(|id| !id.is_empty() && id != "unknown");
-            let existing = storage.get_session_by_id(&session.id)?;
-            let session_fingerprint = fingerprint_for_session(&session);
-            if let Some((pending_fingerprint, _, _)) = pending_imports.get(&session.id) {
-                if *pending_fingerprint == session_fingerprint {
-                    report.skipped_unchanged += 1;
-                    duplicate_of_pending = true;
-                    let duplicates = pending_duplicate_files
-                        .entry(session.id.clone())
-                        .or_default();
-                    if !duplicates.iter().any(|(path, _)| path == &key) {
-                        duplicates.push((key.clone(), previously_captured.clone()));
-                    }
-                    continue;
-                }
-                if let Some((_, first_key, previous_captured)) = pending_imports.remove(&session.id)
-                {
-                    rollback_captured_candidate(
-                        &mut state,
-                        &mut report,
-                        &first_key,
-                        previous_captured,
-                    );
-                }
-                if let Some(duplicates) = pending_duplicate_files.remove(&session.id) {
-                    for (duplicate_key, previous_captured) in duplicates {
-                        rollback_captured_candidate(
-                            &mut state,
-                            &mut report,
-                            &duplicate_key,
-                            previous_captured,
-                        );
-                    }
-                }
-                conflicted_ids.insert(session.id.clone());
-                failed_reason = Some("conflicting sessions share the same capture ID".to_string());
-                continue;
-            }
-            let is_unchanged = existing
-                .as_ref()
-                .and_then(|existing| metadata_value(existing, "content_fingerprint"))
-                .is_some_and(|old| old == session_fingerprint);
-            let duplicate_key = source_id.is_none().then(|| {
-                canonical_duplicate_key(
-                    &metadata_platform(&session),
-                    &normalized_visible_message_fingerprint(&session),
-                )
-            });
-            let duplicate_archived = duplicate_key
-                .as_ref()
-                .is_some_and(|key| duplicate_owners.values().any(|archived| archived == key));
-            if is_unchanged || duplicate_archived {
-                report.skipped_unchanged += 1;
-            } else {
-                if existing.as_ref().is_some_and(|existing| {
-                    metadata_value(existing, "source_path")
-                        .is_some_and(|path| path != key && Path::new(&path).is_file())
-                }) {
-                    conflicted_ids.insert(session.id.clone());
-                    failed_reason =
-                        Some("conflicting sessions share the same capture ID".to_string());
-                    continue;
-                }
-                if let Some(existing) = existing.as_ref() {
-                    if source_id.is_none() {
-                        session.id = existing.id.clone();
-                    }
-                    set_capture_revision(
-                        &mut session,
-                        metadata_u64(existing, "capture_revision").unwrap_or(1) + 1,
-                    );
-                }
-                let session_id = session.id.clone();
-                imports.push(session);
-                pending_imports.insert(
-                    session_id,
-                    (
-                        session_fingerprint,
-                        key.clone(),
-                        previously_captured.clone(),
-                    ),
-                );
-                if let Some(duplicate_key) = duplicate_key {
-                    duplicate_owners.insert(
-                        duplicate_owner_key(&candidate, session_index),
-                        duplicate_key,
-                    );
-                    duplicate_state_changed = true;
-                }
-                imported_from_candidate = true;
+            match batch.stage(
+                session,
+                session_index,
+                &file,
+                &storage,
+                &mut state,
+                &mut report,
+            )? {
+                Outcome::Imported => staged.imported = true,
+                Outcome::Unchanged => {}
+                Outcome::DuplicateOfPending => staged.duplicate_of_pending = true,
+                Outcome::Conflict => staged.conflicted = true,
             }
         }
-        let failed = failed_reason.is_some();
-        if let Some(reason) = failed_reason {
+        if staged.conflicted {
             report.failed_files += 1;
             add_candidate_report(
                 &mut report,
                 &candidate,
                 "failed",
-                Some(reason),
+                Some(CONFLICT_REASON.to_string()),
                 pass,
                 observer,
             );
@@ -714,12 +493,12 @@ fn run_once(
             add_candidate_report(
                 &mut report,
                 &candidate,
-                if imported_from_candidate {
+                if staged.imported {
                     "imported"
                 } else {
                     "unchanged"
                 },
-                if imported_from_candidate {
+                if staged.imported {
                     None
                 } else {
                     Some("duplicate already archived".to_string())
@@ -728,14 +507,21 @@ fn run_once(
                 observer,
             );
         }
-        if !failed
-            && (imported_from_candidate || duplicate_of_pending)
+        if !staged.conflicted
+            && (staged.imported || staged.duplicate_of_pending)
             && let Some(file_state) = state.files.get_mut(&key)
         {
             file_state.captured_fingerprint = Some(fingerprint);
         }
     }
 
+    let ImportBatch {
+        mut imports,
+        conflicted_ids,
+        duplicate_owners,
+        duplicate_state_changed,
+        ..
+    } = batch;
     if !conflicted_ids.is_empty() {
         imports.retain(|session| !conflicted_ids.contains(&session.id));
     }
@@ -754,19 +540,393 @@ fn run_once(
 
     state.last_run_at = Some(now);
     if !options.dry_run {
-        state.pending_hooks.retain(|hint| {
-            if let Some(path) = &hint.path {
-                return !resolved_hint_paths.contains(&PathBuf::from(path));
-            }
-            hint.session_id
-                .as_ref()
-                .is_none_or(|session_id| !resolved_session_ids.contains(session_id))
-        });
+        drop_resolved_hints(
+            &mut state.pending_hooks,
+            &resolved_hint_paths,
+            &resolved_session_ids,
+        );
         save_state(db_path, &state)?;
         remove_capture_inputs(db_path, &queued_records, legacy_journal_removable)?;
     }
     observer(CaptureEvent::PassCompleted { pass });
     Ok(report)
+}
+
+/// One transcript as read from disk or from an OpenCode database.
+struct Transcript {
+    bytes: Vec<u8>,
+    size: u64,
+    modified_at: u64,
+    changed_while_reading: bool,
+}
+
+/// Why a candidate could not be read.
+enum Unread {
+    Failed(String),
+    TooLarge,
+}
+
+fn read_transcript(candidate: &Candidate, now: u64) -> std::result::Result<Transcript, Unread> {
+    match &candidate.kind {
+        CandidateKind::OpenCode {
+            db_path,
+            session_id,
+        } => read_opencode_transcript(&candidate.path, db_path, session_id),
+        CandidateKind::File => read_file_transcript(candidate, now),
+    }
+}
+
+fn read_opencode_transcript(
+    path: &Path,
+    db_path: &Path,
+    session_id: &str,
+) -> std::result::Result<Transcript, Unread> {
+    let snapshot = crate::opencode::load_snapshot(db_path, session_id).map_err(|error| {
+        tracing::warn!(path = %path.display(), %error, "capture could not read OpenCode transcript");
+        Unread::Failed("could not read transcript".to_string())
+    })?;
+    Ok(Transcript {
+        size: snapshot.bytes.len() as u64,
+        bytes: snapshot.bytes,
+        modified_at: snapshot.modified_at_ms,
+        changed_while_reading: false,
+    })
+}
+
+fn read_file_transcript(
+    candidate: &Candidate,
+    now: u64,
+) -> std::result::Result<Transcript, Unread> {
+    let metadata = fs::metadata(&candidate.path)
+        .map_err(|error| Unread::Failed(format!("could not inspect transcript: {error}")))?;
+    let size = metadata.len();
+    if candidate.platform == Platform::DeepSeekHarness
+        && size > crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64
+    {
+        return Err(Unread::TooLarge);
+    }
+    let modified_at = modified_secs(&metadata).unwrap_or(now);
+    let bytes = fs::read(&candidate.path).map_err(|error| {
+        tracing::warn!(path = %candidate.path.display(), %error, "capture could not read transcript");
+        Unread::Failed("could not read transcript".to_string())
+    })?;
+    let changed_while_reading = fs::metadata(&candidate.path).is_ok_and(|after| {
+        after.len() != size || modified_secs(&after).unwrap_or(modified_at) != modified_at
+    });
+    Ok(Transcript {
+        bytes,
+        size,
+        modified_at,
+        changed_while_reading,
+    })
+}
+
+fn modified_secs(metadata: &fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+}
+
+/// How a transcript compares with what earlier runs saw.
+struct Observation {
+    previously_captured: Option<String>,
+    already_captured: bool,
+    /// Safe to import: hinted by a hook, or unchanged since the last run.
+    stable: bool,
+}
+
+/// Record this sighting of a transcript and say whether it can be imported.
+fn observe(
+    state: &mut CaptureState,
+    key: &str,
+    transcript: &Transcript,
+    fingerprint: &str,
+    hinted: bool,
+    now: u64,
+) -> Observation {
+    let previous = state.files.get(key);
+    let unchanged = !transcript.changed_while_reading
+        && previous.is_some_and(|old| {
+            old.size == transcript.size
+                && old.modified_at == transcript.modified_at
+                && old.fingerprint == fingerprint
+        });
+    let previously_captured = previous.and_then(|old| old.captured_fingerprint.clone());
+    let stable_observations = if unchanged {
+        previous
+            .map(|old| old.stable_observations.max(1).saturating_add(1).min(2))
+            .unwrap_or(2)
+    } else {
+        1
+    };
+    state.files.insert(
+        key.to_string(),
+        FileState {
+            size: transcript.size,
+            modified_at: transcript.modified_at,
+            fingerprint: fingerprint.to_string(),
+            captured_fingerprint: previously_captured.clone(),
+            last_seen_at: now,
+            stable_observations,
+        },
+    );
+    Observation {
+        already_captured: previously_captured.as_deref() == Some(fingerprint),
+        previously_captured,
+        stable: !transcript.changed_while_reading && (hinted || stable_observations >= 2),
+    }
+}
+
+const CONFLICT_REASON: &str = "conflicting sessions share the same capture ID";
+
+/// The transcript a parsed session came from.
+struct SourceFile<'a> {
+    candidate: &'a Candidate,
+    key: &'a str,
+    previously_captured: &'a Option<String>,
+}
+
+/// What happened to one parsed session.
+enum Outcome {
+    Imported,
+    Unchanged,
+    DuplicateOfPending,
+    Conflict,
+}
+
+/// What happened across all the sessions of one transcript.
+#[derive(Default)]
+struct Staged {
+    imported: bool,
+    duplicate_of_pending: bool,
+    conflicted: bool,
+}
+
+struct PendingImport {
+    fingerprint: String,
+    key: String,
+    previously_captured: Option<String>,
+}
+
+/// Sessions waiting to be written at the end of a capture pass.
+#[derive(Default)]
+struct ImportBatch {
+    imports: Vec<ChatSessionV1>,
+    pending: HashMap<String, PendingImport>,
+    duplicate_files: HashMap<String, Vec<(String, Option<String>)>>,
+    conflicted_ids: HashSet<String>,
+    duplicate_owners: HashMap<String, String>,
+    duplicate_state_changed: bool,
+}
+
+impl ImportBatch {
+    /// Decide whether a parsed session is new, unchanged or in conflict.
+    fn stage(
+        &mut self,
+        mut session: ChatSessionV1,
+        session_index: usize,
+        file: &SourceFile,
+        storage: &Storage,
+        state: &mut CaptureState,
+        report: &mut CaptureReport,
+    ) -> Result<Outcome> {
+        if self.conflicted_ids.contains(&session.id) {
+            return Ok(Outcome::Conflict);
+        }
+        let source_id = metadata_value(&session, "platform_session_id")
+            .filter(|id| !id.is_empty() && id != "unknown");
+        let existing = storage.get_session_by_id(&session.id)?;
+        let fingerprint = fingerprint_for_session(&session);
+        if let Some(pending) = self.pending.get(&session.id) {
+            if pending.fingerprint != fingerprint {
+                self.reject_pending(&session.id, state, report);
+                return Ok(Outcome::Conflict);
+            }
+            report.skipped_unchanged += 1;
+            self.remember_duplicate(&session.id, file);
+            return Ok(Outcome::DuplicateOfPending);
+        }
+        let is_unchanged = existing
+            .as_ref()
+            .and_then(|existing| metadata_value(existing, "content_fingerprint"))
+            .is_some_and(|old| old == fingerprint);
+        let duplicate_key = source_id.is_none().then(|| {
+            canonical_duplicate_key(
+                &metadata_platform(&session),
+                &normalized_visible_message_fingerprint(&session),
+            )
+        });
+        let duplicate_archived = duplicate_key.as_ref().is_some_and(|key| {
+            self.duplicate_owners
+                .values()
+                .any(|archived| archived == key)
+        });
+        if is_unchanged || duplicate_archived {
+            report.skipped_unchanged += 1;
+            return Ok(Outcome::Unchanged);
+        }
+        if let Some(existing) = existing.as_ref() {
+            if owned_elsewhere(existing, &session.id, file) {
+                self.conflicted_ids.insert(session.id.clone());
+                return Ok(Outcome::Conflict);
+            }
+            if source_id.is_none() {
+                session.id = existing.id.clone();
+            }
+            set_capture_revision(
+                &mut session,
+                metadata_u64(existing, "capture_revision").unwrap_or(1) + 1,
+            );
+        }
+        self.pending.insert(
+            session.id.clone(),
+            PendingImport {
+                fingerprint,
+                key: file.key.to_string(),
+                previously_captured: file.previously_captured.clone(),
+            },
+        );
+        self.imports.push(session);
+        if let Some(duplicate_key) = duplicate_key {
+            self.duplicate_owners.insert(
+                duplicate_owner_key(file.candidate, session_index),
+                duplicate_key,
+            );
+            self.duplicate_state_changed = true;
+        }
+        Ok(Outcome::Imported)
+    }
+
+    fn remember_duplicate(&mut self, session_id: &str, file: &SourceFile) {
+        let duplicates = self
+            .duplicate_files
+            .entry(session_id.to_string())
+            .or_default();
+        if !duplicates.iter().any(|(path, _)| path == file.key) {
+            duplicates.push((file.key.to_string(), file.previously_captured.clone()));
+        }
+    }
+
+    /// Two transcripts disagree about one ID, so neither is imported.
+    fn reject_pending(
+        &mut self,
+        session_id: &str,
+        state: &mut CaptureState,
+        report: &mut CaptureReport,
+    ) {
+        if let Some(pending) = self.pending.remove(session_id) {
+            rollback_captured_candidate(state, report, &pending.key, pending.previously_captured);
+        }
+        for (key, previously_captured) in
+            self.duplicate_files.remove(session_id).unwrap_or_default()
+        {
+            rollback_captured_candidate(state, report, &key, previously_captured);
+        }
+        self.conflicted_ids.insert(session_id.to_string());
+    }
+}
+
+/// Whether another transcript that still exists owns this archived session.
+fn owned_elsewhere(existing: &ChatSessionV1, session_id: &str, file: &SourceFile) -> bool {
+    metadata_value(existing, "source_path").is_some_and(|path| {
+        path != file.key
+            && Path::new(&path).is_file()
+            && still_owns(file.candidate.platform, Path::new(&path), session_id)
+    })
+}
+
+/// Parse a transcript, reporting the candidate here if it yields nothing.
+fn parse_candidate(
+    candidate: &Candidate,
+    bytes: &[u8],
+    report: &mut CaptureReport,
+    pass: u8,
+    observer: &mut dyn FnMut(CaptureEvent),
+) -> Option<Vec<ChatSessionV1>> {
+    let parsed = match parse_transcript_detailed(candidate.platform, &candidate.path, bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::warn!(path = %candidate.path.display(), %error, "capture skipped malformed transcript");
+            report.failed_files += 1;
+            let reason = Some("malformed transcript".to_string());
+            add_candidate_report(report, candidate, "failed", reason, pass, observer);
+            return None;
+        }
+    };
+    if parsed.sessions.is_empty() {
+        report.skipped_empty += 1;
+        let reason = parsed.empty_reason.unwrap_or(EmptyTranscriptReason::Empty);
+        if reason == EmptyTranscriptReason::UnsupportedSourceRecord {
+            report.skipped_unsupported += 1;
+        }
+        let detail = parsed
+            .empty_detail
+            .unwrap_or_else(|| reason.as_str().to_string());
+        add_candidate_report(report, candidate, "empty", Some(detail), pass, observer);
+        return None;
+    }
+    record_extraction_metrics(report, candidate, &parsed.sessions);
+    Some(parsed.sessions)
+}
+
+fn record_extraction_metrics(
+    report: &mut CaptureReport,
+    candidate: &Candidate,
+    sessions: &[ChatSessionV1],
+) {
+    let Some(metadata) = sessions
+        .first()
+        .and_then(|session| serde_json::from_str::<Value>(&session.metadata_json).ok())
+    else {
+        return;
+    };
+    let field = |name: &str| metadata.get(name).cloned().unwrap_or(Value::Null);
+    report.extraction_metrics.insert(
+        candidate.path.to_string_lossy().into_owned(),
+        json!({
+            "records_read": field("records_read"),
+            "visible_messages_extracted": field("visible_messages_extracted"),
+            "records_skipped_by_reason": field("records_skipped_by_reason"),
+            "malformed_records": field("malformed_records")
+        }),
+    );
+}
+
+/// Include transcripts that a hook named but discovery did not find.
+fn add_hinted_candidates(candidates: &mut Vec<Candidate>, hints: &[HookHint]) {
+    let mut known = candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect::<HashSet<_>>();
+    for hint in hints {
+        if let Some(path) = &hint.path {
+            let path = PathBuf::from(path);
+            if path.is_file() && known.insert(path.clone()) {
+                candidates.push(Candidate {
+                    platform: hint.platform,
+                    path,
+                    kind: CandidateKind::File,
+                });
+            }
+        }
+    }
+}
+
+fn drop_resolved_hints(
+    hints: &mut Vec<HookHint>,
+    resolved_paths: &HashSet<PathBuf>,
+    resolved_session_ids: &HashSet<String>,
+) {
+    hints.retain(|hint| {
+        if let Some(path) = &hint.path {
+            return !resolved_paths.contains(Path::new(path));
+        }
+        hint.session_id
+            .as_ref()
+            .is_none_or(|session_id| !resolved_session_ids.contains(session_id))
+    });
 }
 
 fn rollback_captured_candidate(
@@ -787,7 +947,7 @@ fn rollback_captured_candidate(
                 return false;
             }
             candidate.outcome = "failed".to_string();
-            candidate.reason = Some("conflicting sessions share the same capture ID".to_string());
+            candidate.reason = Some(CONFLICT_REASON.to_string());
             true
         });
     if newly_failed {
@@ -1516,6 +1676,12 @@ fn parse_jsonl(
         }
         return Ok(Vec::new());
     }
+    if platform == Platform::ClaudeCode
+        && let Some(agent) = claude_subagent_name(path)
+    {
+        // Subagent records carry the parent's sessionId.
+        session_id = session_id.map(|parent| format!("{parent}:{agent}"));
+    }
     let id = session_id.clone().unwrap_or_else(|| {
         path.file_stem()
             .and_then(|s| s.to_str())
@@ -1828,6 +1994,80 @@ fn antigravity_model_id(object: &Map<String, Value>) -> Option<String> {
     })
 }
 
+/// File stem of a Claude Code subagent transcript, which lives under
+/// `<project>/<session>/subagents/`.
+fn claude_subagent_name(path: &Path) -> Option<&str> {
+    path.parent()?
+        .components()
+        .any(|component| component.as_os_str() == "subagents")
+        .then(|| path.file_stem()?.to_str())
+        .flatten()
+}
+
+/// The parent ID that earlier releases wrongly gave a subagent transcript.
+fn inherited_session_id(platform: Platform, path: &Path) -> Option<String> {
+    let claude_subagent = platform == Platform::ClaudeCode && claude_subagent_name(path).is_some();
+    if !claude_subagent && platform != Platform::Codex {
+        return None;
+    }
+    let mut lines = BufReader::new(fs::File::open(path).ok()?)
+        .lines()
+        .map_while(std::result::Result::ok)
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap_or(Value::Null));
+    if claude_subagent {
+        return lines.find_map(|value| find_string(&value, &["sessionId", "session_id"]));
+    }
+    // A spawned Codex thread repeats its parent's session_meta on line two.
+    let mut ids = lines.by_ref().take(2).filter_map(|value| {
+        (value.get("type").and_then(Value::as_str) == Some("session_meta"))
+            .then(|| value.get("payload").and_then(|p| find_string(p, &["id"])))
+            .flatten()
+    });
+    let own = ids.next()?;
+    ids.next().filter(|parent| *parent != own)
+}
+
+/// Whether the transcript that wrote an archived session still claims its ID.
+/// An unreadable transcript keeps ownership.
+fn still_owns(platform: Platform, path: &Path, session_id: &str) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| parse_transcript_detailed(platform, path, &bytes).ok())
+        .is_none_or(|parsed| parsed.sessions.iter().any(|s| s.id == session_id))
+}
+
+/// Forget that a parent and its subagent were captured when the archived parent
+/// entry holds the subagent's content, so both are imported again.
+fn release_inherited_ids(
+    candidates: &[Candidate],
+    storage: &Storage,
+    state: &mut CaptureState,
+) -> Result<()> {
+    for candidate in candidates {
+        let Some(parent) = inherited_session_id(candidate.platform, &candidate.path) else {
+            continue;
+        };
+        let key = candidate.path.to_string_lossy().into_owned();
+        let parent_id = stable_session_id(candidate.platform, Some(&parent), &candidate.path);
+        let written_by_child = storage
+            .get_session_by_id(&parent_id)?
+            .is_some_and(|s| metadata_value(&s, "source_path").as_deref() == Some(key.as_str()));
+        if !written_by_child {
+            continue;
+        }
+        for (path, file) in &mut state.files {
+            let is_parent = Path::new(path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.ends_with(&parent));
+            if *path == key || is_parent {
+                file.captured_fingerprint = None;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn antigravity_brain_session_id(path: &Path) -> Option<String> {
     let components = path
         .components()
@@ -1876,13 +2116,16 @@ fn parse_codex_jsonl(
 
     let mut messages = Vec::new();
     let mut session_id = None;
+    let mut seen_session_meta = false;
     let mut model = None;
     let mut created_at = None;
     for value in records {
         let is_session_meta = value.get("type").and_then(Value::as_str) == Some("session_meta");
-        // A subagent's session_id can identify its parent. The rollout's
-        // session_meta.id identifies the rollout itself and must take priority.
-        if is_session_meta {
+        // A subagent's session_id can identify its parent. The rollout's own
+        // session_meta.id must take priority. A spawned thread also repeats the
+        // parent's session_meta later, so only the first one counts.
+        if is_session_meta && !seen_session_meta {
+            seen_session_meta = true;
             session_id = value
                 .get("payload")
                 .and_then(|payload| {
@@ -4140,6 +4383,121 @@ mod tests {
                 .imported_sessions,
             0
         );
+    }
+
+    fn write_jsonl(path: &Path, records: &[Value]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lines = records.iter().map(Value::to_string).collect::<Vec<_>>();
+        fs::write(path, lines.join("\n")).unwrap();
+    }
+
+    /// A parent and child transcript in the layout each agent writes.
+    fn parent_and_child(platform: Platform, root: &Path) -> (PathBuf, PathBuf) {
+        if platform == Platform::Codex {
+            let meta = |id: &str| json!({"type": "session_meta", "payload": {"id": id}});
+            let user = |text: &str| {
+                json!({"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": text
+                }})
+            };
+            let parent = root.join("rollout-parent-id.jsonl");
+            let child = root.join("rollout-child-id.jsonl");
+            write_jsonl(&parent, &[meta("parent-id"), user("parent")]);
+            write_jsonl(
+                &child,
+                &[meta("child-id"), meta("parent-id"), user("child")],
+            );
+            (parent, child)
+        } else {
+            let user = |text: &str| {
+                json!({"type": "user", "sessionId": "parent-id",
+                    "message": {"role": "user", "content": text}})
+            };
+            let parent = root.join("project/parent-id.jsonl");
+            let child = root.join("project/parent-id/subagents/agent-a1.jsonl");
+            write_jsonl(&parent, &[user("parent"), user("more")]);
+            write_jsonl(&child, &[user("child"), user("more")]);
+            (parent, child)
+        }
+    }
+
+    fn archived_contents(db: &Path) -> HashSet<String> {
+        let storage = Storage::new(db.to_path_buf());
+        storage
+            .scan_all()
+            .unwrap()
+            .iter()
+            .filter_map(|s| storage.get_session_by_id(&s.id).unwrap())
+            .map(|s| s.messages[0].content.clone())
+            .collect()
+    }
+
+    #[test]
+    fn subagents_do_not_collide_with_their_parent() {
+        for platform in [Platform::Codex, Platform::ClaudeCode] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join("sessions");
+            parent_and_child(platform, &root);
+            let db = dir.path().join("db");
+            let roots = vec![(platform, root)];
+            let options = CaptureOptions::default();
+            run_with_roots(&db, &options, &roots).unwrap();
+            let report = run_with_roots(&db, &options, &roots).unwrap();
+            assert_eq!(report.failed_files, 0, "{platform:?}");
+            assert_eq!(report.imported_sessions, 2, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn parent_overwritten_by_its_subagent_is_recaptured() {
+        for platform in [Platform::Codex, Platform::ClaudeCode] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join("sessions");
+            let (parent, child) = parent_and_child(platform, &root);
+            let db = dir.path().join("db");
+            let roots = vec![(platform, root)];
+            let options = CaptureOptions::default();
+            run_with_roots(&db, &options, &roots).unwrap();
+            run_with_roots(&db, &options, &roots).unwrap();
+
+            // Recreate what earlier releases left behind: one entry under the
+            // parent ID, written from the child, with both files marked done.
+            let child_bytes = fs::read(&child).unwrap();
+            let mut stale = parse_transcript_detailed(platform, &child, &child_bytes)
+                .unwrap()
+                .sessions
+                .remove(0);
+            stale.id = stable_session_id(platform, Some("parent-id"), &parent);
+            fs::remove_dir_all(&db).ok();
+            fs::create_dir_all(&db).unwrap();
+            let mut state = CaptureState::default();
+            for path in [&parent, &child] {
+                let bytes = fs::read(path).unwrap();
+                state.files.insert(
+                    path.to_string_lossy().into_owned(),
+                    FileState {
+                        size: bytes.len() as u64,
+                        modified_at: 0,
+                        fingerprint: fingerprint_bytes(&bytes),
+                        captured_fingerprint: Some(fingerprint_bytes(&bytes)),
+                        last_seen_at: 0,
+                        stable_observations: 2,
+                    },
+                );
+            }
+            save_state(&db, &state).unwrap();
+            Storage::new(db.clone()).append_bulk(vec![stale]).unwrap();
+
+            for _ in 0..3 {
+                let report = run_with_roots(&db, &options, &roots).unwrap();
+                assert_eq!(report.failed_files, 0, "{platform:?}");
+            }
+            assert_eq!(
+                archived_contents(&db),
+                HashSet::from(["parent".to_string(), "child".to_string()]),
+                "{platform:?}"
+            );
+        }
     }
 
     #[test]
