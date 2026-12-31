@@ -137,10 +137,8 @@ pub(crate) fn filename_generation(path: &std::path::Path) -> Option<(u32, bool)>
     let name = path.file_name()?.to_str()?;
     let (stem, compressed) = if let Some(stem) = name.strip_suffix(".jsonl.zstd") {
         (stem, true)
-    } else if let Some(stem) = name.strip_suffix(".jsonl") {
-        (stem, false)
     } else {
-        return None;
+        (name.strip_suffix(".jsonl")?, false)
     };
     if stem == "session" {
         return Some((0, compressed));
@@ -609,7 +607,7 @@ fn apply_event(
         other if other.starts_with("plugin:") || other.starts_with("plugin/") => {
             state.skipped("plugin records");
         }
-        other if object.get("ignorable").and_then(Value::as_bool) == Some(true) => {
+        _ if object.get("ignorable").and_then(Value::as_bool) == Some(true) => {
             state.skipped("ignorable extension records");
         }
         other => {

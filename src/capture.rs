@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -364,6 +365,7 @@ fn run_once(
             .or_default() += 1;
     }
     let storage = Storage::new(db_path.to_path_buf());
+    release_inherited_ids(&candidates, &storage, &mut state)?;
     let mut duplicate_owners = load_duplicate_owners(db_path)?;
     let mut imports = Vec::new();
     let mut pending_imports = HashMap::<String, (String, String, Option<String>)>::new();
@@ -662,8 +664,11 @@ fn run_once(
                 report.skipped_unchanged += 1;
             } else {
                 if existing.as_ref().is_some_and(|existing| {
-                    metadata_value(existing, "source_path")
-                        .is_some_and(|path| path != key && Path::new(&path).is_file())
+                    metadata_value(existing, "source_path").is_some_and(|path| {
+                        path != key
+                            && Path::new(&path).is_file()
+                            && still_owns(candidate.platform, Path::new(&path), &session.id)
+                    })
                 }) {
                     conflicted_ids.insert(session.id.clone());
                     failed_reason =
@@ -1516,6 +1521,12 @@ fn parse_jsonl(
         }
         return Ok(Vec::new());
     }
+    if platform == Platform::ClaudeCode
+        && let Some(agent) = claude_subagent_name(path)
+    {
+        // Subagent records carry the parent's sessionId.
+        session_id = session_id.map(|parent| format!("{parent}:{agent}"));
+    }
     let id = session_id.clone().unwrap_or_else(|| {
         path.file_stem()
             .and_then(|s| s.to_str())
@@ -1828,6 +1839,80 @@ fn antigravity_model_id(object: &Map<String, Value>) -> Option<String> {
     })
 }
 
+/// File stem of a Claude Code subagent transcript, which lives under
+/// `<project>/<session>/subagents/`.
+fn claude_subagent_name(path: &Path) -> Option<&str> {
+    path.parent()?
+        .components()
+        .any(|component| component.as_os_str() == "subagents")
+        .then(|| path.file_stem()?.to_str())
+        .flatten()
+}
+
+/// The parent ID that earlier releases wrongly gave a subagent transcript.
+fn inherited_session_id(platform: Platform, path: &Path) -> Option<String> {
+    let claude_subagent = platform == Platform::ClaudeCode && claude_subagent_name(path).is_some();
+    if !claude_subagent && platform != Platform::Codex {
+        return None;
+    }
+    let mut lines = BufReader::new(fs::File::open(path).ok()?)
+        .lines()
+        .map_while(std::result::Result::ok)
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap_or(Value::Null));
+    if claude_subagent {
+        return lines.find_map(|value| find_string(&value, &["sessionId", "session_id"]));
+    }
+    // A spawned Codex thread repeats its parent's session_meta on line two.
+    let mut ids = lines.by_ref().take(2).filter_map(|value| {
+        (value.get("type").and_then(Value::as_str) == Some("session_meta"))
+            .then(|| value.get("payload").and_then(|p| find_string(p, &["id"])))
+            .flatten()
+    });
+    let own = ids.next()?;
+    ids.next().filter(|parent| *parent != own)
+}
+
+/// Whether the transcript that wrote an archived session still claims its ID.
+/// An unreadable transcript keeps ownership.
+fn still_owns(platform: Platform, path: &Path, session_id: &str) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| parse_transcript_detailed(platform, path, &bytes).ok())
+        .is_none_or(|parsed| parsed.sessions.iter().any(|s| s.id == session_id))
+}
+
+/// Forget that a parent and its subagent were captured when the archived parent
+/// entry holds the subagent's content, so both are imported again.
+fn release_inherited_ids(
+    candidates: &[Candidate],
+    storage: &Storage,
+    state: &mut CaptureState,
+) -> Result<()> {
+    for candidate in candidates {
+        let Some(parent) = inherited_session_id(candidate.platform, &candidate.path) else {
+            continue;
+        };
+        let key = candidate.path.to_string_lossy().into_owned();
+        let parent_id = stable_session_id(candidate.platform, Some(&parent), &candidate.path);
+        let written_by_child = storage
+            .get_session_by_id(&parent_id)?
+            .is_some_and(|s| metadata_value(&s, "source_path").as_deref() == Some(key.as_str()));
+        if !written_by_child {
+            continue;
+        }
+        for (path, file) in &mut state.files {
+            let is_parent = Path::new(path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.ends_with(&parent));
+            if *path == key || is_parent {
+                file.captured_fingerprint = None;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn antigravity_brain_session_id(path: &Path) -> Option<String> {
     let components = path
         .components()
@@ -1876,13 +1961,16 @@ fn parse_codex_jsonl(
 
     let mut messages = Vec::new();
     let mut session_id = None;
+    let mut seen_session_meta = false;
     let mut model = None;
     let mut created_at = None;
     for value in records {
         let is_session_meta = value.get("type").and_then(Value::as_str) == Some("session_meta");
-        // A subagent's session_id can identify its parent. The rollout's
-        // session_meta.id identifies the rollout itself and must take priority.
-        if is_session_meta {
+        // A subagent's session_id can identify its parent. The rollout's own
+        // session_meta.id must take priority. A spawned thread also repeats the
+        // parent's session_meta later, so only the first one counts.
+        if is_session_meta && !seen_session_meta {
+            seen_session_meta = true;
             session_id = value
                 .get("payload")
                 .and_then(|payload| {
@@ -4140,6 +4228,121 @@ mod tests {
                 .imported_sessions,
             0
         );
+    }
+
+    fn write_jsonl(path: &Path, records: &[Value]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lines = records.iter().map(Value::to_string).collect::<Vec<_>>();
+        fs::write(path, lines.join("\n")).unwrap();
+    }
+
+    /// A parent and child transcript in the layout each agent writes.
+    fn parent_and_child(platform: Platform, root: &Path) -> (PathBuf, PathBuf) {
+        if platform == Platform::Codex {
+            let meta = |id: &str| json!({"type": "session_meta", "payload": {"id": id}});
+            let user = |text: &str| {
+                json!({"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": text
+                }})
+            };
+            let parent = root.join("rollout-parent-id.jsonl");
+            let child = root.join("rollout-child-id.jsonl");
+            write_jsonl(&parent, &[meta("parent-id"), user("parent")]);
+            write_jsonl(
+                &child,
+                &[meta("child-id"), meta("parent-id"), user("child")],
+            );
+            (parent, child)
+        } else {
+            let user = |text: &str| {
+                json!({"type": "user", "sessionId": "parent-id",
+                    "message": {"role": "user", "content": text}})
+            };
+            let parent = root.join("project/parent-id.jsonl");
+            let child = root.join("project/parent-id/subagents/agent-a1.jsonl");
+            write_jsonl(&parent, &[user("parent"), user("more")]);
+            write_jsonl(&child, &[user("child"), user("more")]);
+            (parent, child)
+        }
+    }
+
+    fn archived_contents(db: &Path) -> HashSet<String> {
+        let storage = Storage::new(db.to_path_buf());
+        storage
+            .scan_all()
+            .unwrap()
+            .iter()
+            .filter_map(|s| storage.get_session_by_id(&s.id).unwrap())
+            .map(|s| s.messages[0].content.clone())
+            .collect()
+    }
+
+    #[test]
+    fn subagents_do_not_collide_with_their_parent() {
+        for platform in [Platform::Codex, Platform::ClaudeCode] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join("sessions");
+            parent_and_child(platform, &root);
+            let db = dir.path().join("db");
+            let roots = vec![(platform, root)];
+            let options = CaptureOptions::default();
+            run_with_roots(&db, &options, &roots).unwrap();
+            let report = run_with_roots(&db, &options, &roots).unwrap();
+            assert_eq!(report.failed_files, 0, "{platform:?}");
+            assert_eq!(report.imported_sessions, 2, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn parent_overwritten_by_its_subagent_is_recaptured() {
+        for platform in [Platform::Codex, Platform::ClaudeCode] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join("sessions");
+            let (parent, child) = parent_and_child(platform, &root);
+            let db = dir.path().join("db");
+            let roots = vec![(platform, root)];
+            let options = CaptureOptions::default();
+            run_with_roots(&db, &options, &roots).unwrap();
+            run_with_roots(&db, &options, &roots).unwrap();
+
+            // Recreate what earlier releases left behind: one entry under the
+            // parent ID, written from the child, with both files marked done.
+            let child_bytes = fs::read(&child).unwrap();
+            let mut stale = parse_transcript_detailed(platform, &child, &child_bytes)
+                .unwrap()
+                .sessions
+                .remove(0);
+            stale.id = stable_session_id(platform, Some("parent-id"), &parent);
+            fs::remove_dir_all(&db).ok();
+            fs::create_dir_all(&db).unwrap();
+            let mut state = CaptureState::default();
+            for path in [&parent, &child] {
+                let bytes = fs::read(path).unwrap();
+                state.files.insert(
+                    path.to_string_lossy().into_owned(),
+                    FileState {
+                        size: bytes.len() as u64,
+                        modified_at: 0,
+                        fingerprint: fingerprint_bytes(&bytes),
+                        captured_fingerprint: Some(fingerprint_bytes(&bytes)),
+                        last_seen_at: 0,
+                        stable_observations: 2,
+                    },
+                );
+            }
+            save_state(&db, &state).unwrap();
+            Storage::new(db.clone()).append_bulk(vec![stale]).unwrap();
+
+            for _ in 0..3 {
+                let report = run_with_roots(&db, &options, &roots).unwrap();
+                assert_eq!(report.failed_files, 0, "{platform:?}");
+            }
+            assert_eq!(
+                archived_contents(&db),
+                HashSet::from(["parent".to_string(), "child".to_string()]),
+                "{platform:?}"
+            );
+        }
     }
 
     #[test]
