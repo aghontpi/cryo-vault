@@ -80,6 +80,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --check
       - run: cargo test
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy
+      - name: Lint with Clippy
+        run: cargo +1.101.0 clippy --all-targets --locked -- -D warnings
       - run: node --test tests/ui_search.test.mjs
       - run: ./scripts/capture-smoke-test.sh
 

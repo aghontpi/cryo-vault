@@ -3,6 +3,62 @@
 All notable user-facing changes are recorded here. Stable GitHub releases are
 cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
+## [0.6.1] - 2026-12-31
+
+***Stable release for macOS, Linux, and Windows on x64 and ARM64.***
+
+### Updates
+
+- **Lint gate:** CI and release preparation now run Clippy with warnings treated as errors.
+
+### Fixes
+
+- **Codex capture:** A session that spawned a subagent thread is no longer rejected along with the subagent as a duplicate ID.
+- **Claude Code capture:** Subagent transcripts get their own session ID instead of replacing or blocking the parent session.
+- **Archive repair:** A parent entry previously written from its subagent is captured again while both transcripts are still on disk.
+
+### Download
+
+Use the [installation instructions](https://github.com/aghontpi/cryo-vault/blob/v0.6.1/README.md#install-a-release) to install or upgrade the CLI and MCP server. The installer defaults to v0.6.1. Download the viewer separately. On macOS or Linux, make the downloaded file executable with `chmod +x`. Run it and open the complete local URL printed in the terminal.
+
+#### CLI
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-v0.6.1-macos-x64` | `cryo-vault-v0.6.1-macos-arm64` |
+| Linux | `cryo-vault-v0.6.1-linux-x64` | `cryo-vault-v0.6.1-linux-arm64` |
+| Windows | `cryo-vault-v0.6.1-windows-x64.exe` | `cryo-vault-v0.6.1-windows-arm64.exe` |
+
+#### MCP server
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-mcp-v0.6.1-macos-x64` | `cryo-vault-mcp-v0.6.1-macos-arm64` |
+| Linux | `cryo-vault-mcp-v0.6.1-linux-x64` | `cryo-vault-mcp-v0.6.1-linux-arm64` |
+| Windows | `cryo-vault-mcp-v0.6.1-windows-x64.exe` | `cryo-vault-mcp-v0.6.1-windows-arm64.exe` |
+
+#### Viewer
+
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| macOS | `cryo-vault-ui-v0.6.1-macos-x64` | `cryo-vault-ui-v0.6.1-macos-arm64` |
+| Linux | `cryo-vault-ui-v0.6.1-linux-x64` | `cryo-vault-ui-v0.6.1-linux-arm64` |
+| Windows | `cryo-vault-ui-v0.6.1-windows-x64.exe` | `cryo-vault-ui-v0.6.1-windows-arm64.exe` |
+
+### Verification
+
+Regression tests cover both ID collisions and the repair of an overwritten parent. `cargo fmt --check`, `cargo clippy`, `cargo test`, and `./scripts/capture-smoke-test.sh` passed locally. Release CI builds all supported platform targets and smoke-tests packaged viewers.
+
+### Signing Notice
+
+The macOS binaries lack Developer ID signing and notarization. The Windows binaries lack Authenticode signatures.
+
+#### SHA-256
+
+Compare the SHA-256 of your download with its entry in `SHA256SUMS-v0.6.1.txt`.
+
+**Full Changelog**: https://github.com/aghontpi/cryo-vault/compare/v0.6.0...v0.6.1
+
 ## [0.6.0] - 2026-12-30
 
 ***Stable release for macOS, Linux, and Windows on x64 and ARM64.***

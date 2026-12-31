@@ -27,7 +27,7 @@ set -euo pipefail
 # Config
 # ---------------------------------------------------------------------------
 
-DEFAULT_VERSION="v0.6.0"
+DEFAULT_VERSION="v0.6.1"
 GITHUB_REPO="aghontpi/cryo-vault"
 DEFAULT_PREFIX="${HOME}/.cryo-vault"
 
