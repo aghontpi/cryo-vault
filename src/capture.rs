@@ -406,41 +406,20 @@ fn run_once(
                 continue;
             }
         };
-        let Transcript {
-            bytes,
-            size,
-            modified_at,
-            changed_while_reading,
-        } = transcript;
-        let fingerprint = fingerprint_bytes(&bytes);
+        let fingerprint = fingerprint_bytes(&transcript.bytes);
         let key = candidate.path.to_string_lossy().to_string();
-        let previous = state.files.get(&key);
-        let unchanged_observation = !changed_while_reading
-            && previous.is_some_and(|old| {
-                old.size == size && old.modified_at == modified_at && old.fingerprint == fingerprint
-            });
-        let previously_captured = previous.and_then(|old| old.captured_fingerprint.clone());
-        let already_captured = previously_captured.as_deref() == Some(&fingerprint);
-        let stable_observations = if unchanged_observation {
-            previous
-                .map(|old| old.stable_observations.max(1).saturating_add(1).min(2))
-                .unwrap_or(2)
-        } else {
-            1
-        };
         let hinted_path = hinted_paths.contains(&candidate.path);
-        let stable = !changed_while_reading && (hinted_path || stable_observations >= 2);
-
-        state.files.insert(
-            key.clone(),
-            FileState {
-                size,
-                modified_at,
-                fingerprint: fingerprint.clone(),
-                captured_fingerprint: previously_captured.clone(),
-                last_seen_at: now,
-                stable_observations,
-            },
+        let Observation {
+            previously_captured,
+            already_captured,
+            stable,
+        } = observe(
+            &mut state,
+            &key,
+            &transcript,
+            &fingerprint,
+            hinted_path,
+            now,
         );
 
         if !stable {
@@ -449,7 +428,7 @@ fn run_once(
                 &mut report,
                 &candidate,
                 "awaiting second observation",
-                Some(if changed_while_reading {
+                Some(if transcript.changed_while_reading {
                     "transcript changed while being read; retry after it settles".to_string()
                 } else if options.dry_run {
                     "first observation would be recorded by a real run; dry run does not save it"
@@ -485,7 +464,11 @@ fn run_once(
             continue;
         }
 
-        let parsed = match parse_transcript_detailed(candidate.platform, &candidate.path, &bytes) {
+        let parsed = match parse_transcript_detailed(
+            candidate.platform,
+            &candidate.path,
+            &transcript.bytes,
+        ) {
             Ok(parsed) => parsed,
             Err(error) => {
                 tracing::warn!(path = %candidate.path.display(), %error, "capture skipped malformed transcript");
@@ -791,6 +774,56 @@ fn modified_secs(metadata: &fs::Metadata) -> Option<u64> {
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_secs())
+}
+
+/// How a transcript compares with what earlier runs saw.
+struct Observation {
+    previously_captured: Option<String>,
+    already_captured: bool,
+    /// Safe to import: hinted by a hook, or unchanged since the last run.
+    stable: bool,
+}
+
+/// Record this sighting of a transcript and say whether it can be imported.
+fn observe(
+    state: &mut CaptureState,
+    key: &str,
+    transcript: &Transcript,
+    fingerprint: &str,
+    hinted: bool,
+    now: u64,
+) -> Observation {
+    let previous = state.files.get(key);
+    let unchanged = !transcript.changed_while_reading
+        && previous.is_some_and(|old| {
+            old.size == transcript.size
+                && old.modified_at == transcript.modified_at
+                && old.fingerprint == fingerprint
+        });
+    let previously_captured = previous.and_then(|old| old.captured_fingerprint.clone());
+    let stable_observations = if unchanged {
+        previous
+            .map(|old| old.stable_observations.max(1).saturating_add(1).min(2))
+            .unwrap_or(2)
+    } else {
+        1
+    };
+    state.files.insert(
+        key.to_string(),
+        FileState {
+            size: transcript.size,
+            modified_at: transcript.modified_at,
+            fingerprint: fingerprint.to_string(),
+            captured_fingerprint: previously_captured.clone(),
+            last_seen_at: now,
+            stable_observations,
+        },
+    );
+    Observation {
+        already_captured: previously_captured.as_deref() == Some(fingerprint),
+        previously_captured,
+        stable: !transcript.changed_while_reading && (hinted || stable_observations >= 2),
+    }
 }
 
 fn rollback_captured_candidate(
