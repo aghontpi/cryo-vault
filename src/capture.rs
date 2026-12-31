@@ -378,100 +378,40 @@ fn run_once(
     let mut resolved_session_ids = HashSet::new();
 
     for candidate in candidates {
-        let (bytes, size, modified_at, changed_while_reading) = match &candidate.kind {
-            CandidateKind::OpenCode {
-                db_path,
-                session_id,
-            } => match crate::opencode::load_snapshot(db_path, session_id) {
-                Ok(snapshot) => {
-                    let size = snapshot.bytes.len() as u64;
-                    (snapshot.bytes, size, snapshot.modified_at_ms, false)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        path = %candidate.path.display(),
-                        %error,
-                        "capture could not read OpenCode transcript"
-                    );
-                    report.failed_files += 1;
-                    add_candidate_report(
-                        &mut report,
-                        &candidate,
-                        "failed",
-                        Some("could not read transcript".to_string()),
-                        pass,
-                        observer,
-                    );
-                    continue;
-                }
-            },
-            CandidateKind::File => {
-                let metadata = match fs::metadata(&candidate.path) {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        report.failed_files += 1;
-                        add_candidate_report(
-                            &mut report,
-                            &candidate,
-                            "failed",
-                            Some(format!("could not inspect transcript: {error}")),
-                            pass,
-                            observer,
-                        );
-                        continue;
-                    }
-                };
-                let size = metadata.len();
-                if candidate.platform == Platform::DeepSeekHarness
-                    && size > crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64
-                {
-                    report.skipped_empty += 1;
-                    report.skipped_unsupported += 1;
-                    add_candidate_report(
-                        &mut report,
-                        &candidate,
-                        "empty",
-                        Some("DeepSeek Harness transcript exceeds encoded byte limit".to_string()),
-                        pass,
-                        observer,
-                    );
-                    continue;
-                }
-                let modified_at = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(now);
-                let bytes = match fs::read(&candidate.path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        tracing::warn!(path = %candidate.path.display(), %error, "capture could not read transcript");
-                        report.failed_files += 1;
-                        add_candidate_report(
-                            &mut report,
-                            &candidate,
-                            "failed",
-                            Some("could not read transcript".to_string()),
-                            pass,
-                            observer,
-                        );
-                        continue;
-                    }
-                };
-                let changed_while_reading = fs::metadata(&candidate.path).is_ok_and(|after| {
-                    after.len() != size
-                        || after
-                            .modified()
-                            .ok()
-                            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                            .map(|duration| duration.as_secs())
-                            .unwrap_or(modified_at)
-                            != modified_at
-                });
-                (bytes, size, modified_at, changed_while_reading)
+        let transcript = match read_transcript(&candidate, now) {
+            Ok(transcript) => transcript,
+            Err(Unread::Failed(reason)) => {
+                report.failed_files += 1;
+                add_candidate_report(
+                    &mut report,
+                    &candidate,
+                    "failed",
+                    Some(reason),
+                    pass,
+                    observer,
+                );
+                continue;
+            }
+            Err(Unread::TooLarge) => {
+                report.skipped_empty += 1;
+                report.skipped_unsupported += 1;
+                add_candidate_report(
+                    &mut report,
+                    &candidate,
+                    "empty",
+                    Some("DeepSeek Harness transcript exceeds encoded byte limit".to_string()),
+                    pass,
+                    observer,
+                );
+                continue;
             }
         };
+        let Transcript {
+            bytes,
+            size,
+            modified_at,
+            changed_while_reading,
+        } = transcript;
         let fingerprint = fingerprint_bytes(&bytes);
         let key = candidate.path.to_string_lossy().to_string();
         let previous = state.files.get(&key);
@@ -774,6 +714,83 @@ fn run_once(
     }
     observer(CaptureEvent::PassCompleted { pass });
     Ok(report)
+}
+
+/// One transcript as read from disk or from an OpenCode database.
+struct Transcript {
+    bytes: Vec<u8>,
+    size: u64,
+    modified_at: u64,
+    changed_while_reading: bool,
+}
+
+/// Why a candidate could not be read.
+enum Unread {
+    Failed(String),
+    TooLarge,
+}
+
+fn read_transcript(candidate: &Candidate, now: u64) -> std::result::Result<Transcript, Unread> {
+    match &candidate.kind {
+        CandidateKind::OpenCode {
+            db_path,
+            session_id,
+        } => read_opencode_transcript(&candidate.path, db_path, session_id),
+        CandidateKind::File => read_file_transcript(candidate, now),
+    }
+}
+
+fn read_opencode_transcript(
+    path: &Path,
+    db_path: &Path,
+    session_id: &str,
+) -> std::result::Result<Transcript, Unread> {
+    let snapshot = crate::opencode::load_snapshot(db_path, session_id).map_err(|error| {
+        tracing::warn!(path = %path.display(), %error, "capture could not read OpenCode transcript");
+        Unread::Failed("could not read transcript".to_string())
+    })?;
+    Ok(Transcript {
+        size: snapshot.bytes.len() as u64,
+        bytes: snapshot.bytes,
+        modified_at: snapshot.modified_at_ms,
+        changed_while_reading: false,
+    })
+}
+
+fn read_file_transcript(
+    candidate: &Candidate,
+    now: u64,
+) -> std::result::Result<Transcript, Unread> {
+    let metadata = fs::metadata(&candidate.path)
+        .map_err(|error| Unread::Failed(format!("could not inspect transcript: {error}")))?;
+    let size = metadata.len();
+    if candidate.platform == Platform::DeepSeekHarness
+        && size > crate::deepseek_harness::MAX_COMPRESSED_BYTES as u64
+    {
+        return Err(Unread::TooLarge);
+    }
+    let modified_at = modified_secs(&metadata).unwrap_or(now);
+    let bytes = fs::read(&candidate.path).map_err(|error| {
+        tracing::warn!(path = %candidate.path.display(), %error, "capture could not read transcript");
+        Unread::Failed("could not read transcript".to_string())
+    })?;
+    let changed_while_reading = fs::metadata(&candidate.path).is_ok_and(|after| {
+        after.len() != size || modified_secs(&after).unwrap_or(modified_at) != modified_at
+    });
+    Ok(Transcript {
+        bytes,
+        size,
+        modified_at,
+        changed_while_reading,
+    })
+}
+
+fn modified_secs(metadata: &fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
 }
 
 fn rollback_captured_candidate(
