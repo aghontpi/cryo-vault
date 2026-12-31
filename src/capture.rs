@@ -327,27 +327,12 @@ fn run_once(
     let (mut state, queued_records, legacy_journal_removable) = load_capture_inputs(db_path)?;
     let now = now_secs();
     let mut candidates = discover_candidates(roots);
-    let mut known_paths = candidates
-        .iter()
-        .map(|candidate| candidate.path.clone())
-        .collect::<HashSet<_>>();
     let hinted_paths = state
         .pending_hooks
         .iter()
         .filter_map(|hint| hint.path.as_ref().map(PathBuf::from))
         .collect::<HashSet<_>>();
-    for hint in &state.pending_hooks {
-        if let Some(path) = &hint.path {
-            let path = PathBuf::from(path);
-            if path.is_file() && known_paths.insert(path.clone()) {
-                candidates.push(Candidate {
-                    platform: hint.platform,
-                    path,
-                    kind: CandidateKind::File,
-                });
-            }
-        }
-    }
+    add_hinted_candidates(&mut candidates, &state.pending_hooks);
     let mut report = CaptureReport {
         discovered_files: candidates.len(),
         dry_run: options.dry_run,
@@ -555,14 +540,11 @@ fn run_once(
 
     state.last_run_at = Some(now);
     if !options.dry_run {
-        state.pending_hooks.retain(|hint| {
-            if let Some(path) = &hint.path {
-                return !resolved_hint_paths.contains(&PathBuf::from(path));
-            }
-            hint.session_id
-                .as_ref()
-                .is_none_or(|session_id| !resolved_session_ids.contains(session_id))
-        });
+        drop_resolved_hints(
+            &mut state.pending_hooks,
+            &resolved_hint_paths,
+            &resolved_session_ids,
+        );
         save_state(db_path, &state)?;
         remove_capture_inputs(db_path, &queued_records, legacy_journal_removable)?;
     }
@@ -910,6 +892,41 @@ fn record_extraction_metrics(
             "malformed_records": field("malformed_records")
         }),
     );
+}
+
+/// Include transcripts that a hook named but discovery did not find.
+fn add_hinted_candidates(candidates: &mut Vec<Candidate>, hints: &[HookHint]) {
+    let mut known = candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect::<HashSet<_>>();
+    for hint in hints {
+        if let Some(path) = &hint.path {
+            let path = PathBuf::from(path);
+            if path.is_file() && known.insert(path.clone()) {
+                candidates.push(Candidate {
+                    platform: hint.platform,
+                    path,
+                    kind: CandidateKind::File,
+                });
+            }
+        }
+    }
+}
+
+fn drop_resolved_hints(
+    hints: &mut Vec<HookHint>,
+    resolved_paths: &HashSet<PathBuf>,
+    resolved_session_ids: &HashSet<String>,
+) {
+    hints.retain(|hint| {
+        if let Some(path) = &hint.path {
+            return !resolved_paths.contains(Path::new(path));
+        }
+        hint.session_id
+            .as_ref()
+            .is_none_or(|session_id| !resolved_session_ids.contains(session_id))
+    });
 }
 
 fn rollback_captured_candidate(
