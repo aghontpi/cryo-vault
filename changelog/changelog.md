@@ -9,7 +9,7 @@ cut from reviewed, CI-built artifacts and correspond to a `vX.Y.Z` tag.
 
 ### Updates
 
-- **Lint gate:** CI and release preparation now run Clippy with warnings treated as errors.
+- **Lint gate:** CI and release preparation now run Clippy with warnings treated as errors, including a cognitive complexity limit.
 
 ### Fixes
 

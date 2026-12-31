@@ -314,6 +314,8 @@ pub fn run_with_roots_observer(
     Ok(merge_settled_reports(first, second))
 }
 
+// Known debt: the capture loop is over the limit and still needs splitting up.
+#[expect(clippy::cognitive_complexity)]
 fn run_once(
     db_path: &Path,
     options: &CaptureOptions,
