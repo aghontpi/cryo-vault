@@ -368,12 +368,10 @@ fn run_once(
     }
     let storage = Storage::new(db_path.to_path_buf());
     release_inherited_ids(&candidates, &storage, &mut state)?;
-    let mut duplicate_owners = load_duplicate_owners(db_path)?;
-    let mut imports = Vec::new();
-    let mut pending_imports = HashMap::<String, (String, String, Option<String>)>::new();
-    let mut pending_duplicate_files = HashMap::<String, Vec<(String, Option<String>)>>::new();
-    let mut conflicted_ids = HashSet::<String>::new();
-    let mut duplicate_state_changed = false;
+    let mut batch = ImportBatch {
+        duplicate_owners: load_duplicate_owners(db_path)?,
+        ..Default::default()
+    };
     let mut resolved_hint_paths = HashSet::new();
     let mut resolved_session_ids = HashSet::new();
 
@@ -522,121 +520,39 @@ fn run_once(
             resolved_hint_paths.insert(candidate.path.clone());
         }
 
-        let mut imported_from_candidate = false;
-        let mut duplicate_of_pending = false;
-        let mut failed_reason = None;
-        for (session_index, mut session) in sessions.into_iter().enumerate() {
-            if conflicted_ids.contains(&session.id) {
-                failed_reason = Some("conflicting sessions share the same capture ID".to_string());
-                continue;
-            }
-            if let Some(source_id) = metadata_value(&session, "platform_session_id") {
+        let file = SourceFile {
+            candidate: &candidate,
+            key: &key,
+            previously_captured: &previously_captured,
+        };
+        let mut staged = Staged::default();
+        for (session_index, session) in sessions.into_iter().enumerate() {
+            if !batch.conflicted_ids.contains(&session.id)
+                && let Some(source_id) = metadata_value(&session, "platform_session_id")
+            {
                 resolved_session_ids.insert(source_id);
             }
-            let source_id = metadata_value(&session, "platform_session_id")
-                .filter(|id| !id.is_empty() && id != "unknown");
-            let existing = storage.get_session_by_id(&session.id)?;
-            let session_fingerprint = fingerprint_for_session(&session);
-            if let Some((pending_fingerprint, _, _)) = pending_imports.get(&session.id) {
-                if *pending_fingerprint == session_fingerprint {
-                    report.skipped_unchanged += 1;
-                    duplicate_of_pending = true;
-                    let duplicates = pending_duplicate_files
-                        .entry(session.id.clone())
-                        .or_default();
-                    if !duplicates.iter().any(|(path, _)| path == &key) {
-                        duplicates.push((key.clone(), previously_captured.clone()));
-                    }
-                    continue;
-                }
-                if let Some((_, first_key, previous_captured)) = pending_imports.remove(&session.id)
-                {
-                    rollback_captured_candidate(
-                        &mut state,
-                        &mut report,
-                        &first_key,
-                        previous_captured,
-                    );
-                }
-                if let Some(duplicates) = pending_duplicate_files.remove(&session.id) {
-                    for (duplicate_key, previous_captured) in duplicates {
-                        rollback_captured_candidate(
-                            &mut state,
-                            &mut report,
-                            &duplicate_key,
-                            previous_captured,
-                        );
-                    }
-                }
-                conflicted_ids.insert(session.id.clone());
-                failed_reason = Some("conflicting sessions share the same capture ID".to_string());
-                continue;
-            }
-            let is_unchanged = existing
-                .as_ref()
-                .and_then(|existing| metadata_value(existing, "content_fingerprint"))
-                .is_some_and(|old| old == session_fingerprint);
-            let duplicate_key = source_id.is_none().then(|| {
-                canonical_duplicate_key(
-                    &metadata_platform(&session),
-                    &normalized_visible_message_fingerprint(&session),
-                )
-            });
-            let duplicate_archived = duplicate_key
-                .as_ref()
-                .is_some_and(|key| duplicate_owners.values().any(|archived| archived == key));
-            if is_unchanged || duplicate_archived {
-                report.skipped_unchanged += 1;
-            } else {
-                if existing.as_ref().is_some_and(|existing| {
-                    metadata_value(existing, "source_path").is_some_and(|path| {
-                        path != key
-                            && Path::new(&path).is_file()
-                            && still_owns(candidate.platform, Path::new(&path), &session.id)
-                    })
-                }) {
-                    conflicted_ids.insert(session.id.clone());
-                    failed_reason =
-                        Some("conflicting sessions share the same capture ID".to_string());
-                    continue;
-                }
-                if let Some(existing) = existing.as_ref() {
-                    if source_id.is_none() {
-                        session.id = existing.id.clone();
-                    }
-                    set_capture_revision(
-                        &mut session,
-                        metadata_u64(existing, "capture_revision").unwrap_or(1) + 1,
-                    );
-                }
-                let session_id = session.id.clone();
-                imports.push(session);
-                pending_imports.insert(
-                    session_id,
-                    (
-                        session_fingerprint,
-                        key.clone(),
-                        previously_captured.clone(),
-                    ),
-                );
-                if let Some(duplicate_key) = duplicate_key {
-                    duplicate_owners.insert(
-                        duplicate_owner_key(&candidate, session_index),
-                        duplicate_key,
-                    );
-                    duplicate_state_changed = true;
-                }
-                imported_from_candidate = true;
+            match batch.stage(
+                session,
+                session_index,
+                &file,
+                &storage,
+                &mut state,
+                &mut report,
+            )? {
+                Outcome::Imported => staged.imported = true,
+                Outcome::Unchanged => {}
+                Outcome::DuplicateOfPending => staged.duplicate_of_pending = true,
+                Outcome::Conflict => staged.conflicted = true,
             }
         }
-        let failed = failed_reason.is_some();
-        if let Some(reason) = failed_reason {
+        if staged.conflicted {
             report.failed_files += 1;
             add_candidate_report(
                 &mut report,
                 &candidate,
                 "failed",
-                Some(reason),
+                Some(CONFLICT_REASON.to_string()),
                 pass,
                 observer,
             );
@@ -644,12 +560,12 @@ fn run_once(
             add_candidate_report(
                 &mut report,
                 &candidate,
-                if imported_from_candidate {
+                if staged.imported {
                     "imported"
                 } else {
                     "unchanged"
                 },
-                if imported_from_candidate {
+                if staged.imported {
                     None
                 } else {
                     Some("duplicate already archived".to_string())
@@ -658,14 +574,21 @@ fn run_once(
                 observer,
             );
         }
-        if !failed
-            && (imported_from_candidate || duplicate_of_pending)
+        if !staged.conflicted
+            && (staged.imported || staged.duplicate_of_pending)
             && let Some(file_state) = state.files.get_mut(&key)
         {
             file_state.captured_fingerprint = Some(fingerprint);
         }
     }
 
+    let ImportBatch {
+        mut imports,
+        conflicted_ids,
+        duplicate_owners,
+        duplicate_state_changed,
+        ..
+    } = batch;
     if !conflicted_ids.is_empty() {
         imports.retain(|session| !conflicted_ids.contains(&session.id));
     }
@@ -826,6 +749,164 @@ fn observe(
     }
 }
 
+const CONFLICT_REASON: &str = "conflicting sessions share the same capture ID";
+
+/// The transcript a parsed session came from.
+struct SourceFile<'a> {
+    candidate: &'a Candidate,
+    key: &'a str,
+    previously_captured: &'a Option<String>,
+}
+
+/// What happened to one parsed session.
+enum Outcome {
+    Imported,
+    Unchanged,
+    DuplicateOfPending,
+    Conflict,
+}
+
+/// What happened across all the sessions of one transcript.
+#[derive(Default)]
+struct Staged {
+    imported: bool,
+    duplicate_of_pending: bool,
+    conflicted: bool,
+}
+
+struct PendingImport {
+    fingerprint: String,
+    key: String,
+    previously_captured: Option<String>,
+}
+
+/// Sessions waiting to be written at the end of a capture pass.
+#[derive(Default)]
+struct ImportBatch {
+    imports: Vec<ChatSessionV1>,
+    pending: HashMap<String, PendingImport>,
+    duplicate_files: HashMap<String, Vec<(String, Option<String>)>>,
+    conflicted_ids: HashSet<String>,
+    duplicate_owners: HashMap<String, String>,
+    duplicate_state_changed: bool,
+}
+
+impl ImportBatch {
+    /// Decide whether a parsed session is new, unchanged or in conflict.
+    fn stage(
+        &mut self,
+        mut session: ChatSessionV1,
+        session_index: usize,
+        file: &SourceFile,
+        storage: &Storage,
+        state: &mut CaptureState,
+        report: &mut CaptureReport,
+    ) -> Result<Outcome> {
+        if self.conflicted_ids.contains(&session.id) {
+            return Ok(Outcome::Conflict);
+        }
+        let source_id = metadata_value(&session, "platform_session_id")
+            .filter(|id| !id.is_empty() && id != "unknown");
+        let existing = storage.get_session_by_id(&session.id)?;
+        let fingerprint = fingerprint_for_session(&session);
+        if let Some(pending) = self.pending.get(&session.id) {
+            if pending.fingerprint != fingerprint {
+                self.reject_pending(&session.id, state, report);
+                return Ok(Outcome::Conflict);
+            }
+            report.skipped_unchanged += 1;
+            self.remember_duplicate(&session.id, file);
+            return Ok(Outcome::DuplicateOfPending);
+        }
+        let is_unchanged = existing
+            .as_ref()
+            .and_then(|existing| metadata_value(existing, "content_fingerprint"))
+            .is_some_and(|old| old == fingerprint);
+        let duplicate_key = source_id.is_none().then(|| {
+            canonical_duplicate_key(
+                &metadata_platform(&session),
+                &normalized_visible_message_fingerprint(&session),
+            )
+        });
+        let duplicate_archived = duplicate_key.as_ref().is_some_and(|key| {
+            self.duplicate_owners
+                .values()
+                .any(|archived| archived == key)
+        });
+        if is_unchanged || duplicate_archived {
+            report.skipped_unchanged += 1;
+            return Ok(Outcome::Unchanged);
+        }
+        if let Some(existing) = existing.as_ref() {
+            if owned_elsewhere(existing, &session.id, file) {
+                self.conflicted_ids.insert(session.id.clone());
+                return Ok(Outcome::Conflict);
+            }
+            if source_id.is_none() {
+                session.id = existing.id.clone();
+            }
+            set_capture_revision(
+                &mut session,
+                metadata_u64(existing, "capture_revision").unwrap_or(1) + 1,
+            );
+        }
+        self.pending.insert(
+            session.id.clone(),
+            PendingImport {
+                fingerprint,
+                key: file.key.to_string(),
+                previously_captured: file.previously_captured.clone(),
+            },
+        );
+        self.imports.push(session);
+        if let Some(duplicate_key) = duplicate_key {
+            self.duplicate_owners.insert(
+                duplicate_owner_key(file.candidate, session_index),
+                duplicate_key,
+            );
+            self.duplicate_state_changed = true;
+        }
+        Ok(Outcome::Imported)
+    }
+
+    fn remember_duplicate(&mut self, session_id: &str, file: &SourceFile) {
+        let duplicates = self
+            .duplicate_files
+            .entry(session_id.to_string())
+            .or_default();
+        if !duplicates.iter().any(|(path, _)| path == file.key) {
+            duplicates.push((file.key.to_string(), file.previously_captured.clone()));
+        }
+    }
+
+    /// Two transcripts disagree about one ID, so neither is imported.
+    fn reject_pending(
+        &mut self,
+        session_id: &str,
+        state: &mut CaptureState,
+        report: &mut CaptureReport,
+    ) {
+        if let Some(pending) = self.pending.remove(session_id) {
+            rollback_captured_candidate(state, report, &pending.key, pending.previously_captured);
+        }
+        for (key, previously_captured) in
+            self.duplicate_files.remove(session_id).unwrap_or_default()
+        {
+            rollback_captured_candidate(state, report, &key, previously_captured);
+        }
+        self.conflicted_ids.insert(session_id.to_string());
+    }
+}
+
+/// Whether another transcript that still exists owns this archived session.
+fn owned_elsewhere(existing: &ChatSessionV1, session_id: &str, file: &SourceFile) -> bool {
+    metadata_value(existing, "source_path").is_some_and(|path| {
+        path != file.key
+            && Path::new(&path).is_file()
+            && still_owns(file.candidate.platform, Path::new(&path), session_id)
+    })
+}
+
 fn rollback_captured_candidate(
     state: &mut CaptureState,
     report: &mut CaptureReport,
@@ -844,7 +925,7 @@ fn rollback_captured_candidate(
                 return false;
             }
             candidate.outcome = "failed".to_string();
-            candidate.reason = Some("conflicting sessions share the same capture ID".to_string());
+            candidate.reason = Some(CONFLICT_REASON.to_string());
             true
         });
     if newly_failed {
